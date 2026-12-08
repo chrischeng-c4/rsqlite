@@ -11,9 +11,13 @@ use super::cast::cast;
 use super::compare::{and, compare, conversion, from_truth, or, truth, Conversion};
 use super::function;
 use super::pattern::{escape_of, pattern_value, Escape};
+use super::select::QueryResult;
 use super::table::{Column, Table};
 use crate::error::{Error, Result};
-use crate::sql::{Affinity, AggregateFunc, BinaryOp, CompareOp, Expr, PatternOp};
+use crate::sql::{
+    Affinity, AggregateFunc, BinaryOp, CompareOp, Expr, PatternOp, Select, SubqueryTest,
+};
+use std::cell::Cell;
 use crate::value::Value;
 
 /// The names that mean the rowid when no column has that name.
@@ -46,7 +50,25 @@ pub(crate) enum Bound {
     },
     /// The result of the aggregate call with this index in the `SELECT`.
     Aggregate(usize),
-    /// `value [NOT] IN (items)`. The conversion is the one of the affinity of
+    /// Run a correlated subquery for the row, and give what its test gives.
+fn eval_subquery(test: &Test, select: &Select, row: &Row) -> Result<Value> {
+    let run = row.inner.expect("a correlated subquery is in a SELECT");
+    let result = run(select, row.rowids, row.values)?;
+    let mut firsts = result
+        .rows
+        .into_iter()
+        .map(|row| row.into_iter().next().unwrap_or(Value::Null));
+    match test {
+        Test::Scalar => Ok(firsts.next().unwrap_or(Value::Null)),
+        Test::Exists => Ok(Value::Integer(i64::from(firsts.next().is_some()))),
+        Test::In(convert, negated, value) => {
+            let items: Vec<Bound> = firsts.map(Bound::Literal).collect();
+            eval_in(*convert, *negated, value, &items, row)
+        }
+    }
+}
+
+/// `value [NOT] IN (items)`. The conversion is the one of the affinity of
     /// the value.
     InList(Conversion, bool, Box<Bound>, Vec<Bound>),
     /// `CASE [base] WHEN when THEN then ... [ELSE otherwise] END`. Each
@@ -58,6 +80,22 @@ pub(crate) enum Bound {
     },
     /// `name(args)` of a scalar function. The name is in lower case.
     Function(String, Vec<Bound>),
+    /// The value of a column of an outer query, with the affinity and the
+    /// name of that column.
+    Outer(Value, Affinity, String),
+    /// A subquery that runs again for each row: it names a column of this
+    /// query or of a query outside it.
+    Subquery(Test, Box<Select>),
+}
+
+/// What a correlated subquery gives: see [`SubqueryTest`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Test {
+    Scalar,
+    Exists,
+    /// `value [NOT] IN (SELECT ...)`, with the conversion of the affinity of
+    /// the value.
+    In(Conversion, bool, Box<Bound>),
 }
 
 /// An aggregate call of a `SELECT`, with its argument bound to the columns.
@@ -74,6 +112,69 @@ pub(crate) struct AggregateSpec {
 pub(crate) struct Row<'a> {
     pub(crate) rowids: &'a [Option<i64>],
     pub(crate) values: &'a [Value],
+    /// Runs a correlated subquery for this row. Only a `SELECT` has one: no
+    /// other statement has a correlated subquery.
+    pub(crate) inner: Option<RunInner<'a>>,
+}
+
+/// Runs a subquery with the rowids and the values of one row of the query
+/// that has it.
+pub(crate) type RunInner<'a> = &'a dyn Fn(&Select, &[Option<i64>], &[Value]) -> Result<QueryResult>;
+
+/// One row of a query that has a subquery: the scope that the names of the
+/// subquery can come from when the subquery has no column with that name.
+/// `parent` is the query outside this one, if any.
+pub(crate) struct Outer<'a> {
+    pub(crate) tables: &'a [Table],
+    pub(crate) rowids: &'a [Option<i64>],
+    pub(crate) values: &'a [Value],
+    /// Set when a subquery reads a column of this row.
+    pub(crate) used: &'a Cell<bool>,
+    pub(crate) parent: Option<&'a Outer<'a>>,
+}
+
+/// The value of `qualifier.name` in the nearest outer query that has the
+/// column, or `None` when none has it.
+pub(crate) fn outer_column(
+    qualifier: &Option<String>,
+    name: &str,
+    mut outer: Option<&Outer>,
+) -> Result<Option<Expr>> {
+    while let Some(frame) = outer {
+        match resolve(qualifier, name, frame.tables) {
+            Ok(bound) => {
+                frame.used.set(true);
+                let row = Row {
+                    rowids: frame.rowids,
+                    values: frame.values,
+                    inner: None,
+                };
+                let value = eval(&bound, &row)?;
+                return Ok(Some(Expr::Outer {
+                    value,
+                    affinity: affinity(&bound, frame.tables).unwrap_or(Affinity::Blob),
+                    name: column_name(&bound, frame.tables).unwrap_or_default(),
+                }));
+            }
+            Err(error) if !is_no_such_column(&error) => return Err(error),
+            Err(_) => outer = frame.parent,
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the name of a column binds in `tables`. A name that no table has
+/// gives `Ok(false)`; an ambiguous name gives its error.
+pub(crate) fn has_column(qualifier: &Option<String>, name: &str, tables: &[Table]) -> Result<bool> {
+    match resolve(qualifier, name, tables) {
+        Ok(_) => Ok(true),
+        Err(error) if is_no_such_column(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_no_such_column(error: &Error) -> bool {
+    matches!(error, Error::Sql(message) if message.starts_with("no such column: "))
 }
 
 fn no_such_column(table: &Option<String>, name: &str) -> Error {
@@ -120,6 +221,23 @@ pub(crate) fn bind_with(
 ) -> Result<Bound> {
     Ok(match expr {
         Expr::Literal(value) => Bound::Literal(value.clone()),
+        Expr::Outer {
+            value,
+            affinity,
+            name,
+        } => Bound::Outer(value.clone(), *affinity, name.clone()),
+        Expr::Correlated { test, select } => {
+            let test = match test {
+                SubqueryTest::Scalar => Test::Scalar,
+                SubqueryTest::Exists => Test::Exists,
+                SubqueryTest::In { negated, value } => {
+                    let value = bind_with(value, tables, aggregates)?;
+                    let convert = conversion(affinity(&value, tables), None);
+                    Test::In(convert, *negated, Box::new(value))
+                }
+            };
+            Bound::Subquery(test, select.clone())
+        }
         // A `SELECT` replaces its subqueries before it binds, so only the
         // statements without that step reach this arm.
         Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } => {
@@ -304,7 +422,7 @@ fn affinity(bound: &Bound, tables: &[Table]) -> Option<Affinity> {
     match bound {
         Bound::Column(index) => Some(column_at(tables, *index).affinity),
         Bound::Rowid(_) => Some(Affinity::Integer),
-        Bound::Cast(affinity, _) => Some(*affinity),
+        Bound::Cast(affinity, _) | Bound::Outer(_, affinity, _) => Some(*affinity),
         _ => None,
     }
 }
@@ -321,6 +439,7 @@ pub(crate) fn column_name(bound: &Bound, tables: &[Table]) -> Option<String> {
                 None => "rowid".to_string(),
             })
         }
+        Bound::Outer(_, _, name) => Some(name.clone()),
         _ => None,
     }
 }
@@ -328,7 +447,8 @@ pub(crate) fn column_name(bound: &Bound, tables: &[Table]) -> Option<String> {
 /// The value of the expression for one row, or the error of a function.
 pub(crate) fn eval(bound: &Bound, row: &Row) -> Result<Value> {
     match bound {
-        Bound::Literal(value) => Ok(value.clone()),
+        Bound::Literal(value) | Bound::Outer(value, _, _) => Ok(value.clone()),
+        Bound::Subquery(test, select) => eval_subquery(test, select, row),
         Bound::Column(index) => Ok(row.values[*index].clone()),
         Bound::Rowid(source) => Ok(row.rowids[*source].map_or(Value::Null, Value::Integer)),
         Bound::Not(inner) => Ok(from_truth(truth(&eval(inner, row)?).map(|t| !t))),

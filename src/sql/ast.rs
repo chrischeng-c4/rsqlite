@@ -97,6 +97,31 @@ pub enum Expr {
     Subquery(Box<Select>),
     /// `EXISTS (SELECT ...)`. `NOT EXISTS` is `Not(Exists(..))`.
     Exists(Box<Select>),
+    /// The value of a column of an outer query, for its current row. Only
+    /// the executor makes it: the parser never gives it. `name` is the
+    /// declared name of the column.
+    Outer {
+        value: Value,
+        affinity: Affinity,
+        name: String,
+    },
+    /// A subquery that names a column of an outer query, so it runs again
+    /// for each row of that query. Only the executor makes it.
+    Correlated {
+        test: SubqueryTest,
+        select: Box<Select>,
+    },
+}
+
+/// What a correlated subquery gives.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SubqueryTest {
+    /// `(SELECT ...)`: the first column of the first row, or NULL.
+    Scalar,
+    /// `EXISTS (SELECT ...)`.
+    Exists,
+    /// `value [NOT] IN (SELECT ...)`.
+    In { negated: bool, value: Box<Expr> },
 }
 
 /// An aggregate function.

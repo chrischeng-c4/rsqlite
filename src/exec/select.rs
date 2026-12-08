@@ -125,7 +125,7 @@ fn sort_key(
 }
 
 /// The expression of the result column whose alias is `name`.
-fn alias_expr<'a>(name: &str, select: &'a Select) -> Option<&'a Expr> {
+pub(super) fn alias_expr<'a>(name: &str, select: &'a Select) -> Option<&'a Expr> {
     select.columns.iter().find_map(|column| match column {
         ResultColumn::Expr {
             expr,
@@ -216,7 +216,9 @@ fn expand_aliases(expr: &Expr, select: &Select, tables: &[Table]) -> Expr {
         | Expr::Aggregate { .. }
         | Expr::Subquery(_)
         | Expr::Exists(_)
-        | Expr::InSelect { .. } => expr.clone(),
+        | Expr::InSelect { .. }
+        | Expr::Outer { .. }
+        | Expr::Correlated { .. } => expr.clone(),
     }
 }
 
