@@ -71,6 +71,8 @@ pub struct Pager {
     journal: Box<dyn Storage>,
     pub(super) header: Header,
     pub(super) page_count: u32,
+    /// Zero each page that joins the freelist while this setting is on.
+    secure_delete: bool,
     /// The number of pages of the database that is in the storage.
     disk_pages: u32,
     /// The write-ahead log, when the database has one.
@@ -266,6 +268,7 @@ impl Pager {
             journal,
             header: Header::new(NEW_PAGE_SIZE, 1),
             page_count: 1,
+            secure_delete: false,
             disk_pages: 0,
             wal,
             wal_index: WalIndex::empty(),
@@ -816,6 +819,16 @@ impl Pager {
             return unsupported("a change to a database with UTF-16 text");
         }
         Ok(())
+    }
+
+    /// Whether to zero freed pages in this connection.
+    pub(crate) fn secure_delete(&self) -> bool {
+        self.secure_delete
+    }
+
+    /// Set secure deletion for later changes in this connection.
+    pub(crate) fn set_secure_delete(&mut self, enabled: bool) {
+        self.secure_delete = enabled;
     }
 
     /// Replace the content of page `number`. This starts a transaction when
