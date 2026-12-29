@@ -37,6 +37,7 @@ mod package;
 mod params;
 mod pattern;
 mod pragma_journal;
+mod pragma_secure_delete;
 mod predicate;
 #[cfg(unix)]
 mod programs;

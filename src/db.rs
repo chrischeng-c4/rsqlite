@@ -84,6 +84,7 @@ impl Database {
     /// `CREATE TABLE`, `CREATE INDEX`, `DROP INDEX`, `INSERT`, `DELETE`,
     /// `UPDATE` and `VACUUM` change the database. `PRAGMA journal_mode`
     /// reads the mode, or switches it to `wal` or `delete`.
+    /// `PRAGMA secure_delete` reads or changes whether removed data is overwritten with zeros.
     /// When such a statement gives an error, it changes nothing, and the
     /// statements before it stay.
     ///
@@ -322,8 +323,11 @@ impl Database {
     }
 
     /// `PRAGMA journal_mode`, read or set to `wal` or `delete`, and
-    /// `PRAGMA wal_checkpoint`. The other pragmas and the other modes are unsupported.
+    /// `PRAGMA wal_checkpoint`, and `PRAGMA secure_delete`.
     fn pragma(&mut self, name: &str, value: Option<&str>) -> Result<QueryResult> {
+        if name.eq_ignore_ascii_case("secure_delete") {
+            return self.secure_delete(value);
+        }
         if name.eq_ignore_ascii_case("wal_checkpoint") {
             return self.wal_checkpoint(value);
         }
@@ -355,6 +359,29 @@ impl Database {
         }
         set_journal_mode(&mut self.pager, wal)?;
         Ok(read_journal_mode(&self.pager))
+    }
+
+    /// Read or change the secure-delete setting of this connection.
+    fn secure_delete(&mut self, value: Option<&str>) -> Result<QueryResult> {
+        if let Some(value) = value {
+            let enabled = match value.to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => true,
+                "0" | "off" | "false" | "no" => false,
+                _ => {
+                    return Err(Error::Unsupported(format!(
+                        "PRAGMA secure_delete = {value}"
+                    )))
+                }
+            };
+            self.pager.set_secure_delete(enabled);
+            if let Some(temp) = self.temp.as_mut() {
+                temp.set_secure_delete(enabled);
+            }
+        }
+        Ok(QueryResult {
+            columns: vec!["secure_delete".into()],
+            rows: vec![vec![Value::Integer(self.pager.secure_delete().into())]],
+        })
     }
 
     /// `PRAGMA wal_checkpoint`, with an optional mode.
@@ -395,7 +422,9 @@ impl Database {
     /// The temp pager. It is made at the first call: an empty database in memory.
     fn temp_pager(&mut self) -> Result<&mut Pager> {
         if self.temp.is_none() {
-            self.temp = Some(Pager::from_storage(Box::new(MemStorage::new(Vec::new())))?);
+            let mut temp = Pager::from_storage(Box::new(MemStorage::new(Vec::new())))?;
+            temp.set_secure_delete(self.pager.secure_delete());
+            self.temp = Some(temp);
         }
         Ok(self.temp.as_mut().expect("the temp pager was just made"))
     }
@@ -575,6 +604,36 @@ mod tests {
         let error = db.query(sql).unwrap_err();
         assert!(matches!(error, Error::Sql(_)), "{sql}: {error:?}");
         error.to_string()
+    }
+
+    #[test]
+    fn secure_delete_scrubs_temp_pages_created_before_or_after_the_setting() {
+        for already_exists in [false, true] {
+            let mut db = memory();
+            let create = "CREATE TEMP TABLE t(a TEXT)";
+            if already_exists {
+                db.query(create).unwrap();
+            }
+            db.query("PRAGMA secure_delete=ON").unwrap();
+            if !already_exists {
+                db.query(create).unwrap();
+            }
+            let marker = b"synthetic-temp-page";
+            let text = "synthetic-temp-page".repeat(1100);
+            db.execute_with("INSERT INTO t VALUES (?)", &[Value::Text(text)])
+                .unwrap();
+            let marked_pages = |pager: &mut Pager| {
+                (1..=pager.page_count())
+                    .filter(|&number| {
+                        let bytes = pager.read_page(number).unwrap();
+                        bytes.windows(marker.len()).any(|part| part == marker)
+                    })
+                    .count()
+            };
+            assert!(marked_pages(db.temp_pager().unwrap()) >= 4);
+            db.query("DELETE FROM t").unwrap();
+            assert_eq!(marked_pages(db.temp_pager().unwrap()), 0);
+        }
     }
 
     #[test]
