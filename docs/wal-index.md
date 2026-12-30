@@ -143,6 +143,32 @@ and cleanup writes counted separately.
 | Leave WAL mode | 23 |
 | Close | 22 |
 
-### Linux
+### Linux, 2026-12-30
 
-The 180-second CI run will supply the Linux CPU type and counts.
+Ubuntu 26.04.1, x86_64, Intel Xeon Platinum 8573C, with 4 logical CPUs
+available to the test. [CI run 52703702778](https://github.com/chrischeng-c4/rsqlite/actions/runs/52703702778)
+checked commit `d9bd0769878bc91dcc2b864e9fea1081e66e70f4` with SQLite 3.54.1.
+The existing Linux coverage job ran
+`cargo test --locked --test it wal_programs -- --nocapture` with `RSQLITE_WAL_SECONDS=180` and an eight-minute step limit.
+All six tests passed in 180.17 seconds, with zero lost acknowledged commits,
+zero mismatched snapshots, and successful integrity checks.
+
+| Checked operation | rsqlite | SQLite |
+| --- | ---: | ---: |
+| Acknowledged commits | 28,500 | 27,856 |
+| Recovered unacknowledged commits | 0 | 1 |
+| Reads | 11,222 | 11,062 |
+| Checkpoint responses | 12,257 | 11,666 |
+| Positive-backfill responses | 5,679 | 5,819 |
+| Clean closes | 1,336 | 1,491 |
+| SIGKILLs | 3,230 | 2,985 |
+
+The directed interruption test observed a write before every one of the 30
+commit kills and 30 TRUNCATE checkpoint kills. It verified SIGKILL and the
+absence of an acknowledgement for all 60. All 60 met the interruption
+checks above.
+
+All four CI jobs passed on this commit. The coverage check reported 31,882
+of 31,904 lines covered (99.93%), the same measured percentage as the base.
+All six coverage checks passed. The tests model process stops and recorded
+write failures. Physical power-loss testing remains open.
