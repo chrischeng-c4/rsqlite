@@ -324,7 +324,11 @@ fn lock_probe() {
 /// True when another process can take a lock on the byte now: `'r'` for a
 /// shared lock, `'w'` for an exclusive lock.
 fn other_can_lock(path: &Path, kind: char, byte: ShmByte) -> bool {
-    let spec = format!("{}|{kind}|{}|1", path.display(), byte.offset());
+    other_can_range(path, kind, byte.offset(), 1)
+}
+
+fn other_can_range(path: &Path, kind: char, start: i64, len: i64) -> bool {
+    let spec = format!("{}|{kind}|{start}|{len}", path.display());
     let out = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -479,4 +483,142 @@ fn a_file_open_for_reading_only_cannot_take_an_exclusive_byte() {
     handle.shm_lock(ShmByte::DMS, false).unwrap();
     let err = handle.shm_lock(ShmByte::WRITE, true).unwrap_err();
     assert!(matches!(&err, Error::Io(_)), "{err:?}");
+}
+
+#[test]
+fn a_read_only_first_handle_allows_a_later_writer() {
+    let dir = TempDir::new("lock-read-first");
+    let path = dir.file("a.db");
+    drop(open(&path));
+    let mut reader = Locked::join(File::open(&path).unwrap()).unwrap();
+    assert!(reader.check_writable().is_err());
+    reader.lock(Level::Shared).unwrap();
+    let mut writer = Locked::join(open(&path)).unwrap();
+    writer.check_writable().expect("the later file is writable");
+    writer.lock(Level::Reserved).unwrap();
+    assert!(reader.reserved_by_other().unwrap());
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(!other_can_range(&path, 'w', RESERVED_BYTE, 1));
+    drop(writer);
+    assert!(other_can_range(&path, 'w', RESERVED_BYTE, 1));
+    assert!(!other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+    drop(reader);
+    assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+}
+
+#[test]
+fn a_later_read_only_handle_cannot_write_through_the_first_handle() {
+    let dir = TempDir::new("lock-write-first");
+    let path = dir.file("a.db");
+    let mut writer = Locked::join(open(&path)).unwrap();
+    writer.lock(Level::Shared).unwrap();
+    let mut reader = Locked::join(File::open(&path).unwrap()).unwrap();
+    reader.lock(Level::Shared).unwrap();
+    assert!(
+        reader.check_writable().is_err(),
+        "the read-only handle became writable"
+    );
+    assert!(reader.lock(Level::Reserved).is_err());
+    drop(reader);
+    assert!(!other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+    writer.lock(Level::Exclusive).unwrap();
+    drop(writer);
+    assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+}
+
+#[test]
+fn a_new_handle_checks_permissions_after_the_file_changes_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("lock-change-permissions");
+    let path = dir.file("a.db");
+    std::fs::write(&path, b"old").unwrap();
+    let mut first = FileStorage::open(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    // This probe closes its descriptor before the first handle takes a lock.
+    // It also gives the correct expected result on a machine running as root.
+    let writable = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .is_ok();
+    first.lock_shared().unwrap();
+    let mut second = FileStorage::open(&path).unwrap();
+    assert_eq!(second.check_writable().is_ok(), writable);
+    assert!(first.check_writable().is_ok());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut third = FileStorage::open(&path).unwrap();
+    assert!(third.check_writable().is_ok());
+    assert_eq!(second.check_writable().is_ok(), writable);
+    drop((second, third));
+    assert!(!other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+
+    // With no read permission, a cached open must fail like a fresh open.
+    first.unlock();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = File::open(&path).is_ok();
+    first.lock_shared().unwrap();
+    let new = FileStorage::open(&path);
+    assert_eq!(new.is_ok(), readable);
+    drop(new);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+    drop(first);
+    assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+}
+
+#[test]
+fn aliases_share_the_lock_and_a_replacement_file_has_its_own_lock() {
+    let dir = TempDir::new("lock-alias-replacement");
+    let path = dir.file("a.db");
+    let alias = dir.file("alias.db");
+    std::fs::write(&path, b"old").unwrap();
+    std::fs::hard_link(&path, &alias).unwrap();
+    let mut first = FileStorage::open(&path).unwrap();
+    first.lock_shared().unwrap();
+    let mut same = FileStorage::open(&alias).unwrap();
+    assert!(is_busy(same.lock_exclusive()));
+    drop(same);
+    assert!(!other_can_range(&alias, 'w', SHARED_FIRST, SHARED_SIZE));
+    std::fs::rename(&path, dir.file("moved.db")).unwrap();
+    std::fs::write(&path, b"new").unwrap();
+    let mut replacement = FileStorage::open(&path).unwrap();
+    replacement.lock_exclusive().unwrap();
+    let mut bytes = [0; 3];
+    replacement.read_at(0, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"new");
+    first.read_at(0, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"old");
+    assert!(!other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+    drop(replacement);
+    assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+    assert!(!other_can_range(&alias, 'w', SHARED_FIRST, SHARED_SIZE));
+    drop(first);
+    assert!(other_can_range(&alias, 'w', SHARED_FIRST, SHARED_SIZE));
+}
+
+#[test]
+fn repeated_shm_opens_keep_the_other_byte_locks() {
+    use super::wal_shared::ShmAccess;
+    use super::wal_shm::ShmFile;
+    let dir = TempDir::new("lock-shm-repeat");
+    let path = dir.file("a.db-shm");
+    let mut first = ShmFile::open(&path).unwrap();
+    let mark = ShmByte::READ_MARKS[1];
+    first.lock(ShmByte::DMS, false).unwrap();
+    first.lock(ShmByte::WRITE, true).unwrap();
+    first.lock(mark, false).unwrap();
+    for _ in 0..32 {
+        let mut next = ShmFile::open(&path).unwrap();
+        next.lock(ShmByte::DMS, false).unwrap();
+        next.lock(mark, false).unwrap();
+        assert!(is_busy(next.lock(ShmByte::WRITE, true)));
+        drop(next);
+    }
+    assert!(!other_can_lock(&path, 'w', ShmByte::DMS));
+    assert!(!other_can_lock(&path, 'w', ShmByte::WRITE));
+    assert!(!other_can_lock(&path, 'w', mark));
+    drop(first);
+    assert!(other_can_lock(&path, 'w', ShmByte::DMS));
+    assert!(other_can_lock(&path, 'w', ShmByte::WRITE));
+    assert!(other_can_lock(&path, 'w', mark));
 }
