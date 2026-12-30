@@ -4,7 +4,8 @@
 
 use super::level::Level;
 use crate::error::{Error, Result};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::path::Path;
 
 /// One handle of a database file, with its own lock level.
 #[derive(Debug)]
@@ -14,8 +15,13 @@ pub struct Locked {
 }
 
 impl Locked {
-    /// A handle of `file`.
-    pub fn join(file: File) -> Result<Locked> {
+    /// A handle of the file at `path`.
+    pub fn open(path: &Path, create: bool, write: bool) -> std::io::Result<Locked> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(write)
+            .create(create && write)
+            .open(path)?;
         Ok(Locked {
             file,
             level: Level::None,

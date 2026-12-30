@@ -109,6 +109,25 @@ enum Handle {
 }
 
 impl Handle {
+    fn open(path: &Path, create: bool, database: bool) -> std::io::Result<Self> {
+        let open = |write| {
+            if database {
+                Locked::open(path, create, write).map(Handle::Database)
+            } else {
+                OpenOptions::new()
+                    .read(true)
+                    .write(write)
+                    .create(create && write)
+                    .open(path)
+                    .map(Handle::Side)
+            }
+        };
+        match open(true) {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => open(false),
+            other => other,
+        }
+    }
+
     fn file(&self) -> &File {
         match self {
             Handle::Database(locked) => locked.file(),
@@ -244,14 +263,7 @@ impl FileStorage {
     /// file that this call makes gets the mark "the name is not safe yet".
     fn handle(&mut self, create: bool) -> Result<Option<&mut Handle>> {
         if self.file.is_none() {
-            let open = |create: bool| {
-                let mut options = OpenOptions::new();
-                options.read(true).write(true).create(create);
-                match options.open(&self.path) {
-                    Err(e) if e.kind() == ErrorKind::PermissionDenied => File::open(&self.path),
-                    other => other,
-                }
-            };
+            let open = |create| Handle::open(&self.path, create, self.database);
             let name = self.shown.as_ref().unwrap_or(&self.path).display();
             let opened = match open(false) {
                 Err(e) if create && e.kind() == ErrorKind::NotFound => {
@@ -270,11 +282,7 @@ impl FileStorage {
                 let opened = (trace.label.clone(), self.path.clone());
                 trace.opened.borrow_mut().push(opened);
             }
-            self.file = Some(if self.database {
-                Handle::Database(Locked::join(file)?)
-            } else {
-                Handle::Side(file)
-            });
+            self.file = Some(file);
         }
         Ok(self.file.as_mut())
     }

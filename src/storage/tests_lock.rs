@@ -622,3 +622,178 @@ fn repeated_shm_opens_keep_the_other_byte_locks() {
     assert!(other_can_lock(&path, 'w', ShmByte::WRITE));
     assert!(other_can_lock(&path, 'w', mark));
 }
+
+#[test]
+fn duplicate_descriptors_wait_for_the_last_lock_and_then_close() {
+    let dir = TempDir::new("lock-deferred-close");
+    let path = dir.file("a.db");
+    let mut first = Locked::join(open(&path)).unwrap();
+    let idle = Locked::join(open(&path)).unwrap();
+    assert_eq!(first.deferred_count(), 0);
+    first.lock(Level::Shared).unwrap();
+    // Force the rare path where an already open inode has another descriptor.
+    let duplicate = Locked::join(open(&path)).unwrap();
+    assert_eq!(first.deferred_count(), 1);
+    drop(duplicate);
+    assert_eq!(idle.deferred_count(), 1);
+    assert!(!other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+    first.unlock(Level::None);
+    // The idle handle stays alive. Closing the last handle is not necessary.
+    assert_eq!(idle.deferred_count(), 0);
+    assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+
+    // The database lock level is NONE, but other processes are still blocked
+    // by the DMS and WRITE byte locks. Neither duplicate may close yet.
+    first.shm_lock(ShmByte::DMS, false).unwrap();
+    first.shm_lock(ShmByte::WRITE, true).unwrap();
+    drop(Locked::join(open(&path)).unwrap());
+    drop(Locked::join(open(&path)).unwrap());
+    assert_eq!(idle.deferred_count(), 2);
+    assert!(!other_can_lock(&path, 'w', ShmByte::DMS));
+    assert!(!other_can_lock(&path, 'w', ShmByte::WRITE));
+    first.shm_unlock(ShmByte::DMS);
+    assert_eq!(idle.deferred_count(), 2);
+    assert!(other_can_lock(&path, 'w', ShmByte::DMS));
+    assert!(!other_can_lock(&path, 'w', ShmByte::WRITE));
+    first.shm_unlock(ShmByte::WRITE);
+    assert_eq!(idle.deferred_count(), 0);
+    assert!(other_can_lock(&path, 'w', ShmByte::WRITE));
+}
+
+#[cfg(not(any(target_os = "android", target_os = "redox")))]
+#[test]
+fn only_permission_errors_use_the_read_only_fallback() {
+    use super::lock::access_result;
+    use nix::errno::Errno;
+    use std::io::ErrorKind;
+    assert!(access_result(Ok(())).unwrap().is_ok());
+    for error in [Errno::EACCES, Errno::EPERM] {
+        assert_eq!(
+            access_result(Err(error)).unwrap().unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+    for error in [Errno::EROFS, Errno::ENOENT, Errno::ENOSYS, Errno::EINVAL] {
+        assert!(access_result(Err(error)).is_none(), "{error}");
+    }
+}
+
+/// Use a real read-only descriptor even on a system where the test user can
+/// write a file with mode 0444. Keep the count under a low limit in a child.
+#[test]
+fn a_read_only_descriptor_is_reused_with_a_low_limit() {
+    const CHILD: &str = "RSQLITE_TEST_EXPLICIT_READ_ONLY_CHURN";
+    if std::env::var_os(CHILD).is_none() {
+        let out = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "ulimit -n 256 || exit 1; exec \"$@\"",
+                "explicit-read-only-child",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::tests_lock::a_read_only_descriptor_is_reused_with_a_low_limit",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        println!("{stdout}");
+        return;
+    }
+    use crate::reference::{self, Sqlite3};
+    use std::os::unix::fs::FileExt;
+    let dir = TempDir::new("explicit-read-only-churn");
+    let path = dir.file("a.db");
+    reference::exec(&path, "CREATE TABLE t(a); INSERT INTO t VALUES (1);").unwrap();
+    let mut reader = Locked::open(&path, false, false).unwrap();
+    assert!(reader.check_writable().is_err());
+    reader.lock(Level::Shared).unwrap();
+    let mut sqlite = Sqlite3::open(&path);
+    let blocked = |sqlite: &mut Sqlite3| {
+        let out = sqlite.run("BEGIN EXCLUSIVE; ROLLBACK;");
+        assert!(out.contains("database is locked"), "{out}");
+    };
+    blocked(&mut sqlite);
+    for cycle in 1..=2000 {
+        let mut next = Locked::open(&path, false, false).unwrap();
+        assert!(next.check_writable().is_err());
+        next.lock(Level::Shared).unwrap();
+        let mut header = [0; 16];
+        next.file().read_exact_at(&mut header, 0).unwrap();
+        assert_eq!(&header, b"SQLite format 3\0");
+        drop(next);
+        if cycle % 500 == 0 {
+            blocked(&mut sqlite);
+        }
+    }
+    // A later read-write open gets a different access mode, and its close
+    // keeps the old reader's process lock.
+    let mut writer = Locked::open(&path, false, true).unwrap();
+    writer.check_writable().unwrap();
+    writer.lock(Level::Reserved).unwrap();
+    drop(writer);
+    blocked(&mut sqlite);
+    drop(reader);
+    assert_eq!(sqlite.run("INSERT INTO t VALUES (2);"), "");
+    assert_eq!(sqlite.run("SELECT a FROM t ORDER BY a;"), "1\n2\n");
+    assert_eq!(sqlite.run("PRAGMA integrity_check;"), "ok\n");
+    println!(
+        "2000 explicit read-only opens under a 256-FD limit; external locks and integrity verified"
+    );
+}
+
+#[test]
+fn an_unavailable_access_check_keeps_the_real_open_and_its_locks() {
+    let dir = TempDir::new("lock-unavailable-access-check");
+    let path = dir.file("a.db");
+    let mut first = Locked::join(open(&path)).unwrap();
+    first.lock(Level::Shared).unwrap();
+    // A platform that has no effective access probe must use a real open.
+    let second = Locked::open_with_access(&path, false, true, |_, _| None).unwrap();
+    assert!(second.check_writable().is_ok());
+    assert_eq!(first.deferred_count(), 1);
+    drop(second);
+    assert_eq!(first.deferred_count(), 1);
+    assert!(!other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+    first.unlock(Level::None);
+    assert_eq!(first.deferred_count(), 0);
+    assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+}
+
+#[test]
+fn a_file_replaced_during_the_access_check_uses_its_new_inode() {
+    use std::os::unix::fs::FileExt;
+    let dir = TempDir::new("lock-replaced-during-access-check");
+    let path = dir.file("a.db");
+    let moved = path.with_extension("moved");
+    std::fs::write(&path, b"old").unwrap();
+    let mut old = Locked::open(&path, false, true).unwrap();
+    old.lock(Level::Shared).unwrap();
+    // The first path lookup found the old inode. Change the name between
+    // this lookup and the second lookup, without using another lock handle.
+    let mut replacement = Locked::open_with_access(&path, false, true, |path, _| {
+        std::fs::rename(path, path.with_extension("moved")).unwrap();
+        std::fs::write(path, b"new").unwrap();
+        Some(Ok(()))
+    })
+    .unwrap();
+    replacement.lock(Level::Exclusive).unwrap();
+    let mut bytes = [0; 3];
+    old.file().read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(&bytes, b"old");
+    replacement.file().read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(&bytes, b"new");
+    assert!(!other_can_range(&moved, 'w', SHARED_FIRST, SHARED_SIZE));
+    assert!(!other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+    drop(replacement);
+    assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+    assert!(!other_can_range(&moved, 'w', SHARED_FIRST, SHARED_SIZE));
+    drop(old);
+    assert!(other_can_range(&moved, 'w', SHARED_FIRST, SHARED_SIZE));
+}
