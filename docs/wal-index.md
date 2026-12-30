@@ -60,4 +60,89 @@ Both systems:
   and kills. A commit that is lost, a part of a transaction or a fault of
   `PRAGMA integrity_check` fails the test.
 
-The results of the longer runs (macOS and Linux, with the CPU) come here.
+## The concurrent and recovery tests
+
+- Six independent processes share a local WAL. Three use the rsqlite public
+  API, and three use the pinned SQLite program. Each transaction changes two
+  account balances, a transaction number, a per-writer marker, and its last
+  30 log rows. Every reader checks the exact balances, markers and log rows
+  against the transaction history. A second read in the same transaction
+  must give the same state. A killed, unacknowledged commit can advance the
+  transaction number by one. Every other operation must preserve the exact
+  number. The end of the run reconciles every writer and checks both programs.
+- The test counts the exit status from each actual SIGKILL. It also counts
+  acknowledged commits, recovered commits, reads, checkpoint responses,
+  responses with positive backfill counts, and clean closes on each side.
+  A checkpoint response can include frames copied earlier. A separate test
+  verifies that both sides cannot read a complete uncommitted transaction.
+- A test kills SQLite during a commit or a TRUNCATE checkpoint. The commit
+  starts after the write transaction has answered, and the test observes the
+  WAL grow. The checkpoint starts with committed frames in the WAL, and the
+  test observes the main file change. A commit is interrupted when recovery
+  shows that it did not take effect. A TRUNCATE checkpoint is interrupted
+  when frames are still in the WAL before recovery. The exit status proves
+  SIGKILL; the test distinguishes an interrupted operation from a completed
+  operation whose answer was not received.
+- The storage test stops rsqlite at each recorded write in a chosen operation.
+  It tests opening an existing or missing index, rebuilding a damaged index
+  after opening, commit, PASSIVE and TRUNCATE checkpoint, leaving WAL mode,
+  and close. Each test runs with whole-write failure and partial-write
+  failure. The latter writes half the bytes when a write is larger than 8
+  bytes. The test keeps open, operation and cleanup counts separate. It
+  prevents a cleanup checkpoint from repairing the files before the reference
+  program checks the rows. The test also checks the main file separately after
+  complete checkpoints. These tests model write failures and process stops.
+  Physical loss of power remains untested.
+
+- With LLVM coverage active, each rsqlite child gets its own raw profile
+  directory. A clean exit publishes its profiles to the collection directory
+  under unique names. A SIGKILL can leave the raw profile incomplete. The
+  coverage collector processes the parent and all clean child profiles and
+  checks them normally.
+
+## Longer runs
+
+The developer run sets `RSQLITE_WAL_SECONDS=600`. The CI step uses 180
+seconds in the existing Linux coverage job, with an eight-minute step limit.
+Both runs print the platform and the counts for each program. The CPU model
+is recorded separately when the test cannot read it.
+
+### macOS, 2026-12-30
+
+Apple M1 Max, arm64, with 10 logical CPUs available to the test. The run used
+SQLite 3.54.1, the current main code at `184ed52`, and the test changes in
+this issue. It passed in 600.88 seconds, with zero lost acknowledged commits,
+zero mismatched snapshots, and successful integrity checks.
+
+| Checked operation | rsqlite | SQLite |
+| --- | ---: | ---: |
+| Acknowledged commits | 28,136 | 24,177 |
+| Recovered unacknowledged commits | 0 | 8 |
+| Reads | 11,091 | 9,531 |
+| Checkpoint responses | 11,762 | 9,926 |
+| Positive-backfill responses | 5,035 | 4,371 |
+| Clean closes | 1,413 | 1,230 |
+| SIGKILLs | 3,110 | 2,613 |
+
+In the non-instrumented short run, the SQLite interruption test observed
+writes before all 30 commit kills and all 30 TRUNCATE checkpoint kills. All
+60 had no acknowledgement, and all met the interruption checks above. The two programs
+also passed all six step-by-step uncommitted-transaction cases. Each of the
+16 operation and failure-mode combinations in the stepped storage test
+passed. The successful controls had these target write counts, with open
+and cleanup writes counted separately.
+
+| Operation | Recorded target writes |
+| --- | ---: |
+| Open with an index | 14 |
+| Open without an index | 16 |
+| Rebuild after open | 12 |
+| Commit | 6 |
+| PASSIVE checkpoint | 21 |
+| TRUNCATE checkpoint | 30 |
+| Leave WAL mode | 23 |
+| Close | 22 |
+
+### Linux
+
+The 180-second CI run will supply the Linux CPU type and counts.

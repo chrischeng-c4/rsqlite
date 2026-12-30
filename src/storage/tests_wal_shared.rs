@@ -39,6 +39,11 @@ struct Steps {
     /// The number of the next call, and the action that runs before a call.
     calls: Rc<Cell<u32>>,
     action: Rc<RefCell<Option<(u32, Action)>>>,
+    /// Counts for the individually targeted stop tests.
+    mutations: Rc<Cell<u32>>,
+    shm_mutations: Rc<Cell<u32>>,
+    count_growth: bool,
+    damage_header: Rc<Cell<bool>>,
 }
 
 impl Steps {
@@ -71,6 +76,7 @@ impl Steps {
     /// comes after them when the connection stops here.
     fn write(&self, len: usize) -> (usize, Result<()>) {
         self.call();
+        self.mutations.set(self.mutations.get() + 1);
         let stopped = || Err(Error::Io("the connection stopped".into()));
         match self.writes.get() {
             None => (len, Ok(())),
@@ -148,6 +154,26 @@ impl Storage for SteppedFile {
 
     fn unlock(&mut self) {
         self.0.unlock();
+    }
+
+    fn keep_open(&mut self, keep: bool) {
+        self.0.keep_open(keep);
+    }
+
+    fn check_in_place(&mut self) -> Result<()> {
+        self.0.check_in_place()
+    }
+
+    fn make(&mut self) -> Result<()> {
+        self.0.make()
+    }
+
+    fn check_writable(&mut self) -> Result<()> {
+        self.0.check_writable()
+    }
+
+    fn reserved_by_other(&mut self) -> Result<bool> {
+        self.0.reserved_by_other()
     }
 }
 
@@ -251,10 +277,22 @@ impl ShmIo for SteppedShm {
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
         self.1.call();
+        if self.1.damage_header.replace(false) {
+            // Damage one valid header copy using the open, locked file itself.
+            let mut first = [0; 48];
+            let mut second = [0; 48];
+            self.0.read_at(0, &mut first)?;
+            self.0.read_at(48, &mut second)?;
+            assert_eq!(first, second);
+            assert_eq!(first[12], 1);
+            second[16] ^= 1;
+            self.0.write_at(48, &second)?;
+        }
         self.0.read_at(offset, buf)
     }
 
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.1.shm_mutations.set(self.1.shm_mutations.get() + 1);
         let (len, result) = self.1.write(bytes.len());
         if len > 0 {
             self.0.write_at(offset, &bytes[..len])?;
@@ -263,6 +301,10 @@ impl ShmIo for SteppedShm {
     }
 
     fn grow(&mut self, size: u64) -> Result<()> {
+        if self.1.count_growth && self.0.size()? < size {
+            self.1.shm_mutations.set(self.1.shm_mutations.get() + 1);
+            self.1.write(0).1?;
+        }
         self.0.grow(size)
     }
 }
@@ -2234,97 +2276,254 @@ fn a_stop_at_each_write_of_a_checkpoint_beside_a_reader_of_sqlite3() {
     stops_beside_sqlite3("INSERT INTO t VALUES (0);", "INSERT INTO t VALUES (2)", 1);
 }
 
-/// The state of the files before rsqlite starts.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Before {
-    /// Frames that no checkpoint copied, with a good index.
-    Frames,
-    /// The same, and a writer stopped between the two copies of the header.
-    BadIndex,
-    /// The same, and no `-shm` file.
-    NoIndex,
+#[test]
+fn the_stepped_file_can_make_a_missing_database_file() {
+    let dir = TempDir::new("stepped-create");
+    let path = dir.file("a.db");
+    let storage = FileStorage::open(&path).unwrap();
+    let mut stepped = SteppedFile(Box::new(storage), Steps::default());
+    assert!(!path.exists());
+    stepped.make().unwrap();
+    assert!(path.exists());
+    assert_eq!(stepped.size().unwrap(), 0);
 }
 
-/// rsqlite stops at each write of `sql` and of its close. `sqlite3` made the
-/// frames before and was killed. Then sqlite3 has all rows, and both programs
-/// can write.
-fn sqlite3_after_stops(before: Before, sql: &str, half: bool) {
+/// Separate open, operation and Drop so that a close cannot hide a missed checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StopPhase {
+    Open,
+    OpenWithoutIndex,
+    Rebuild,
+    Commit,
+    Passive,
+    Truncate,
+    LeaveWal,
+    Close,
+}
+
+impl StopPhase {
+    fn is_open(self) -> bool {
+        matches!(self, Self::Open | Self::OpenWithoutIndex)
+    }
+
+    fn statement(self, frames: i64) -> Option<(&'static str, Vec<Vec<crate::Value>>)> {
+        use crate::Value::{Integer, Text};
+        let statement = match self {
+            Self::Rebuild => (
+                "SELECT a, b FROM t",
+                vec![vec![Integer(1), Text("x".into())]],
+            ),
+            Self::Commit => ("INSERT INTO t(a) VALUES (2)", vec![]),
+            Self::Passive => (
+                "PRAGMA wal_checkpoint(PASSIVE)",
+                vec![vec![Integer(0), Integer(frames), Integer(frames)]],
+            ),
+            Self::Truncate => (
+                "PRAGMA wal_checkpoint(TRUNCATE)",
+                vec![vec![Integer(0), Integer(0), Integer(0)]],
+            ),
+            Self::LeaveWal => (
+                "PRAGMA journal_mode = delete",
+                vec![vec![Text("delete".into())]],
+            ),
+            Self::Open | Self::OpenWithoutIndex | Self::Close => return None,
+        };
+        Some(statement)
+    }
+}
+
+/// Copy from another process. An open and close in our process would drop its POSIX locks.
+fn main_file_rows(path: &Path, copy: &Path) -> String {
+    let status = std::process::Command::new("cp")
+        .arg(path)
+        .arg(copy)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    reference::run_script(copy, "SELECT a, b FROM t ORDER BY a;").unwrap()
+}
+
+/// Start with the same committed, uncheckpointed row and stop at each write
+/// of a single chosen operation. Drop cannot repair the files under test.
+fn sqlite3_after_stops(phase: StopPhase, half: bool) {
     let dir = TempDir::new("wal-stop-alone");
     let first = dir.file("first.db");
     let beside = |path: &Path, suffix: &str| format!("{}{suffix}", path.display());
     let mut other = Sqlite3::open(&first);
-    other.run("PRAGMA journal_mode = wal; CREATE TABLE t(a, b);");
-    other.run("INSERT INTO t VALUES (1, zeroblob(9000)); UPDATE t SET b = 'x';");
+    assert_eq!(
+        other.run(
+            "PRAGMA page_size = 512; PRAGMA journal_mode = wal;
+             PRAGMA wal_autocheckpoint = 0; CREATE TABLE t(a, b);
+             PRAGMA wal_checkpoint(TRUNCATE);"
+        ),
+        "wal\n0\n0|0|0\n"
+    );
+    assert_eq!(
+        other.run("INSERT INTO t VALUES (1, zeroblob(9000)); UPDATE t SET b = 'x';"),
+        ""
+    );
+    assert_eq!(other.run("SELECT a, b FROM t;"), "1|x\n");
     other.kill();
-    let writes_row = sql.starts_with("INSERT");
-    for writes in 0.. {
-        let path = dir.file(&format!("{writes}.db"));
+    let size = std::fs::metadata(beside(&first, "-wal")).unwrap().len();
+    assert!(size > 32 && (size - 32) % (512 + 24) == 0);
+    let frames = ((size - 32) / (512 + 24)) as i64;
+    assert!(frames > 0);
+    assert_eq!(main_file_rows(&first, &dir.file("seed-main.db")), "");
+    let statement = phase.statement(frames);
+    let mut completed = false;
+
+    for budget in 0..=1024 {
+        let path = dir.file(&format!("{budget}.db"));
         std::fs::copy(&first, &path).unwrap();
-        std::fs::copy(beside(&first, "-wal"), beside(&path, "-wal")).unwrap();
+        let wal = beside(&path, "-wal");
         let shm = beside(&path, "-shm");
-        if before != Before::NoIndex {
+        std::fs::copy(beside(&first, "-wal"), &wal).unwrap();
+        if phase != StopPhase::OpenWithoutIndex {
             std::fs::copy(beside(&first, "-shm"), &shm).unwrap();
         }
         let steps = Steps {
             half,
+            count_growth: true,
             ..Steps::default()
         };
-        steps.writes.set(Some(writes));
-        // The open builds the index, so it can stop too.
-        let pager = try_stepped_pager(&path, &steps);
-        let opened = pager.is_ok();
-        let result = pager.and_then(|pager| {
-            if before == Before::BadIndex {
-                let mut bytes = std::fs::read(&shm).unwrap();
-                bytes[48 + 16] ^= 1;
-                std::fs::write(&shm, bytes).unwrap();
+        let name = format!("{phase:?}, write budget {budget}, half {half}");
+        if phase.is_open() {
+            steps.writes.set(Some(budget));
+        }
+        let opened = try_stepped_pager(&path, &steps);
+        let open_attempts = steps.mutations.get();
+        let mut acknowledged = false;
+        let target_attempts;
+        let stopped;
+        let cleanup_attempts;
+        if phase.is_open() {
+            target_attempts = open_attempts;
+            stopped = steps.stopped();
+            if !stopped {
+                assert!(opened.is_ok(), "{name}: the open failed");
+                assert!(steps.shm_mutations.get() > 2, "{name}: no index build");
             }
-            crate::db::Database::with_pager(pager)
-                .query(sql)
-                .map(|_| ())
-        });
-        let stopped = steps.stopped();
-        let name = format!("{before:?}, {sql}, {writes} writes, half {half}");
-        assert!(opened || stopped, "{name}");
+            steps.writes.set(Some(0));
+            drop(opened);
+            cleanup_attempts = steps.mutations.get() - open_attempts;
+        } else {
+            let pager = opened.unwrap();
+            assert!(open_attempts > 0, "{name}: no initial index build");
+            let mut mine = crate::db::Database::with_pager(pager);
+            let before_shm = steps.shm_mutations.get();
+            if phase == StopPhase::Rebuild {
+                steps.damage_header.set(true);
+            }
+            steps.writes.set(Some(budget));
+            if phase == StopPhase::Close {
+                drop(mine);
+                stopped = steps.stopped();
+                target_attempts = steps.mutations.get() - open_attempts;
+                cleanup_attempts = 0;
+                if !stopped {
+                    assert!(!Path::new(&wal).exists(), "{name}");
+                    assert!(!Path::new(&shm).exists(), "{name}");
+                    assert_eq!(
+                        main_file_rows(&path, &dir.file("closed-main.db")),
+                        "1|x\n",
+                        "{name}"
+                    );
+                }
+            } else {
+                let (sql, want) = statement.as_ref().expect("this phase runs SQL");
+                let result = mine.query(sql);
+                stopped = steps.stopped();
+                target_attempts = steps.mutations.get() - open_attempts;
+                acknowledged = result.is_ok();
+                if phase == StopPhase::Rebuild {
+                    assert!(!steps.damage_header.get(), "{name}: index was not damaged");
+                }
+                if !stopped {
+                    let rows = result.unwrap().rows;
+                    assert_eq!(&rows, want, "{name}");
+                    if phase == StopPhase::Rebuild {
+                        assert!(
+                            steps.shm_mutations.get() - before_shm > 2,
+                            "{name}: no second index build"
+                        );
+                    }
+                    if phase == StopPhase::Truncate {
+                        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "{name}");
+                    }
+                    if phase == StopPhase::LeaveWal {
+                        assert!(!Path::new(&wal).exists(), "{name}");
+                        assert!(!Path::new(&shm).exists(), "{name}");
+                    }
+                    if matches!(
+                        phase,
+                        StopPhase::Passive | StopPhase::Truncate | StopPhase::LeaveWal
+                    ) {
+                        assert_eq!(
+                            main_file_rows(&path, &dir.file("checked-main.db")),
+                            "1|x\n",
+                            "{name}: target operation did not copy the first commit"
+                        );
+                    }
+                }
+                steps.writes.set(Some(0));
+                let after_target = steps.mutations.get();
+                drop(mine);
+                cleanup_attempts = steps.mutations.get() - after_target;
+            }
+        }
 
         let mut after = Sqlite3::open(&path);
-        let seen = after.run("SELECT sum(a), max(b) FROM t;");
-        let (old, new) = ("1|x\n", "3|x\n");
-        assert!(seen == old || (writes_row && seen == new), "{name}: {seen}");
-        assert!(result.is_err() || !writes_row || seen == new, "{name}");
+        let seen = after.run("SELECT a, b FROM t ORDER BY a;");
+        let (old, new) = ("1|x\n", "1|x\n2|\n");
+        assert!(
+            seen == old || (phase == StopPhase::Commit && seen == new),
+            "{name}: {seen}"
+        );
+        if phase == StopPhase::Commit && acknowledged {
+            assert_eq!(seen, new, "{name}: an acknowledged commit was lost");
+        }
         assert_eq!(after.run("INSERT INTO t(a) VALUES (10);"), "", "{name}");
         assert_eq!(after.run("PRAGMA integrity_check;"), "ok\n", "{name}");
         let mut mine = crate::db::Database::open(&path).unwrap();
         mine.query("INSERT INTO t(a) VALUES (20)").unwrap();
         drop((after, mine));
-        let want = if seen == new { "33|x" } else { "31|x" };
-        let rows = reference::run_script(&path, "SELECT sum(a), max(b) FROM t;").unwrap();
-        assert_eq!(rows.trim_end(), want, "{name}");
+        let want = format!("{seen}10|\n20|\n");
+        let rows = reference::run_script(&path, "SELECT a, b FROM t ORDER BY a;").unwrap();
+        assert_eq!(rows, want, "{name}");
+        assert_eq!(
+            reference::run_script(&path, "PRAGMA integrity_check;").unwrap(),
+            "ok\n",
+            "{name}"
+        );
         if !stopped {
-            result.unwrap();
-            assert!(writes > 8, "{name}");
-            return;
+            assert!(target_attempts > 0, "{name}: no target writes");
+            println!("{phase:?}, half {half}: {open_attempts} open write attempts, {target_attempts} target, {cleanup_attempts} cleanup, budget 0..{budget}");
+            completed = true;
+            break;
         }
     }
+    assert!(completed, "{phase:?}, half {half}: write budget exhausted");
 }
 
 #[test]
 fn sqlite3_has_all_rows_after_a_stop_at_each_write_of_rsqlite() {
-    let insert = "INSERT INTO t(a) VALUES (2)";
-    let passive = "PRAGMA wal_checkpoint(PASSIVE)";
-    let cases = [
-        (Before::Frames, insert, false),
-        (Before::Frames, passive, true),
-        (Before::Frames, "PRAGMA wal_checkpoint(TRUNCATE)", false),
-        (Before::Frames, "PRAGMA journal_mode = delete", false),
-        (Before::Frames, "PRAGMA journal_mode = delete", true),
-        (Before::BadIndex, insert, true),
-        (Before::BadIndex, passive, false),
-        (Before::NoIndex, insert, false),
+    let phases = [
+        StopPhase::Open,
+        StopPhase::OpenWithoutIndex,
+        StopPhase::Rebuild,
+        StopPhase::Commit,
+        StopPhase::Passive,
+        StopPhase::Truncate,
+        StopPhase::LeaveWal,
+        StopPhase::Close,
     ];
     std::thread::scope(|scope| {
-        for (before, sql, half) in cases {
-            scope.spawn(move || sqlite3_after_stops(before, sql, half));
+        for half in [false, true] {
+            scope.spawn(move || {
+                for phase in phases {
+                    sqlite3_after_stops(phase, half);
+                }
+            });
         }
     });
 }

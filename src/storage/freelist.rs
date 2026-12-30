@@ -85,6 +85,11 @@ impl Pager {
             if (count as usize) < self.usable_size() / 4 - 8 {
                 set_field(&mut page, 8 + 4 * count as usize, number);
                 set_field(&mut page, 4, count + 1);
+                if self.secure_delete() {
+                    // A leaf has no useful content. The normal page write
+                    // keeps the old content available for rollback.
+                    self.write_page(number, vec![0; self.header.page_size as usize])?;
+                }
                 return self.write_page(trunk, page);
             }
         }

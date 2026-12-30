@@ -71,8 +71,18 @@ What exists:
   database file between the rollback journal and WAL mode. Leaving WAL mode
   copies the frames to the database file and removes the `-wal` and `-shm`
   files. It is busy while another connection has the database open.
-  The other modes (`truncate`, `persist`, `memory`, `off`) and the other
-  `PRAGMA` statements give the error "unsupported".
+  The other modes (`truncate`, `persist`, `memory`, `off`) give the error
+  "unsupported".
+- `PRAGMA secure_delete`. It reads the setting as 0 or 1. Set it with
+  `ON`, `OFF`, or an equivalent boolean value. It is off by default in
+  each new connection. It applies to later changes in the connection,
+  including those in the temporary database. It stays set across a rollback.
+  With it on, the database overwrites removed table and index content with
+  zeros, including pages that join the free list. Pages freed before it was
+  on can still hold old data. A rollback journal and old WAL frames can
+  contain earlier data. In WAL mode the main database file changes at a
+  checkpoint. The setting does not erase copies of file data that the
+  operating system or storage device keeps. The FAST mode is unsupported.
 - `PRAGMA wal_checkpoint`, with no mode, with a mode in parentheses or after
   `=`. A checkpoint copies the newest committed version of each page from the
   `-wal` file to the database file. It waits for nobody. The modes:
@@ -441,7 +451,8 @@ for each line. The number is the issue that adds the feature.
 - The other functions, `COLLATE` and a default that is `CURRENT_TIME`,
   `CURRENT_DATE` or `CURRENT_TIMESTAMP`
   ([#29](https://github.com/faberline/rsqlite/issues/29)).
-- The `PRAGMA` statements other than `journal_mode` and `wal_checkpoint`
+- The `PRAGMA` statements other than `journal_mode`, `wal_checkpoint` and
+  `secure_delete`
   ([#30](https://github.com/faberline/rsqlite/issues/30)).
 - `ALTER TABLE ... DROP COLUMN` and `RENAME COLUMN` and
   `STRICT` ([#34](https://github.com/faberline/rsqlite/issues/34)).
