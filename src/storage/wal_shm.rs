@@ -29,8 +29,6 @@ use super::wal_shared::ShmAccess;
 use super::Storage;
 use crate::error::{Error, Result};
 #[cfg(unix)]
-use std::fs::OpenOptions;
-#[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::path::Path;
@@ -99,12 +97,9 @@ pub(super) struct ShmFile {
 impl ShmFile {
     /// The file at `path`. The file is made when it does not exist.
     pub(super) fn open(path: &Path) -> Result<ShmFile> {
-        let mut options = OpenOptions::new();
-        let file = options.read(true).write(true).create(true).open(path);
-        let file = file.map_err(|e| Error::Io(format!("cannot open {}: {e}", path.display())))?;
-        Ok(ShmFile {
-            locked: Locked::join(file)?,
-        })
+        let locked = Locked::open(path, true, true)
+            .map_err(|e| Error::Io(format!("cannot open {}: {e}", path.display())))?;
+        Ok(ShmFile { locked })
     }
 }
 

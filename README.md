@@ -637,6 +637,21 @@ These are the differences in the features that `rsqlite` has.
     program makes the database first, only a `ROLLBACK` ends the transaction.
   - With a rollback journal, `BEGIN` takes SHARED at once, and the lock stays
     until `COMMIT` or `ROLLBACK`.
+  - On unix, database and `-shm` handles share file descriptors by device
+    and inode where effective-access checks work on the file system. The
+    table keeps separate descriptors for read-only and read-write handles.
+    Before it reuses a descriptor, it checks the identity of the file and the
+    effective access rights of the caller. A duplicate descriptor that could
+    release a lock stays open until all database locks and SHM byte locks of
+    the process are free. Tests on macOS and Linux check repeated opens with a
+    low descriptor limit. The current `nix` API has no `AT_EACCESS` flag on
+    Android, so the Android code path uses a real open. Extra descriptors can
+    stay open while locks are held. The same limit applies where the lock
+    backend works but the effective-access check is unavailable. The unix
+    lock backend requires `fcntl` commands that the Redox API does not
+    provide. The access check and the open are separate operations. Shared
+    descriptors do not model every system-specific open policy or a change
+    of credentials during concurrent use.
   - On other platforms, a write transaction locks the whole file, and a
     reader takes no lock. These locks do not work with the locks of the
     reference version.

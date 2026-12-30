@@ -101,3 +101,190 @@ fn a_close_in_another_thread_does_not_drop_a_lock() {
     });
     assert_eq!(free, 0, "the lock was gone");
 }
+
+#[cfg(unix)]
+const FD_CASE: &str = "RSQLITE_TEST_DESCRIPTOR_CASE";
+
+#[cfg(unix)]
+fn descriptor_directory() -> Option<&'static str> {
+    if cfg!(target_os = "linux") {
+        Some("/proc/self/fd")
+    } else if cfg!(target_os = "macos") {
+        Some("/dev/fd")
+    } else {
+        ["/proc/self/fd", "/dev/fd"]
+            .into_iter()
+            .find(|path| std::fs::read_dir(path).is_ok())
+    }
+}
+
+#[cfg(unix)]
+fn assert_writer_blocked(other: &mut Sqlite3, wal: bool) {
+    let out = if wal {
+        other.run("INSERT INTO t VALUES (99);")
+    } else {
+        other.run("BEGIN EXCLUSIVE; ROLLBACK;")
+    };
+    assert!(out.contains("database is locked"), "{out}");
+}
+
+/// The parent starts this test by itself, with a low descriptor limit, so
+/// other tests running at the same time cannot affect the count.
+#[cfg(unix)]
+#[test]
+fn descriptor_churn_child() {
+    use rsqlite::Value;
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(mode) = std::env::var(FD_CASE) else {
+        return;
+    };
+    let wal = mode == "wal";
+    let readonly = mode == "readonly";
+    assert!(wal || readonly || mode == "delete");
+    let journal_mode = if wal { "wal" } else { "delete" };
+    let dir = TempDir::new("descriptor-churn");
+    let path = dir.file("a.db");
+    reference::exec(
+        &path,
+        &format!(
+            "PRAGMA journal_mode = {journal_mode}; CREATE TABLE t(a); INSERT INTO t VALUES (1);"
+        ),
+    )
+    .unwrap();
+    if readonly {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+            Ok(_) => println!(
+                "mode 0444 still permits writes for this user; the unit test a_read_only_descriptor_is_reused_with_a_low_limit exercises actual read-only descriptors"
+            ),
+        }
+    }
+    let descriptor_directory = descriptor_directory();
+    let live_descriptors = || -> std::io::Result<usize> {
+        // The directory descriptor itself is counted in every measurement.
+        match descriptor_directory {
+            Some(path) => Ok(std::fs::read_dir(path)?.count()),
+            None => Ok(0),
+        }
+    };
+    let before = live_descriptors().unwrap();
+    let mut other = if readonly {
+        None
+    } else {
+        Some(Sqlite3::open(&path))
+    };
+    let mut held = Database::open(&path).unwrap();
+    held.query("BEGIN").unwrap();
+    if wal {
+        held.query("INSERT INTO t VALUES (2)").unwrap();
+    } else {
+        held.query("SELECT a FROM t").unwrap();
+    }
+    if let Some(other) = &mut other {
+        assert_writer_blocked(other, wal);
+    }
+    let holding = live_descriptors().unwrap();
+    let mut peak = holding;
+    let mut after_drop_peak = holding;
+    for cycle in 1..=2000 {
+        let mut again = Database::open(&path).unwrap_or_else(|error| {
+            panic!("{mode}: open {cycle}, before {before}, peak {peak}: {error}")
+        });
+        let rows = again.query("SELECT a FROM t ORDER BY a").unwrap().rows;
+        assert_eq!(rows, [[Value::Integer(1)]], "{mode}: read {cycle}");
+        peak = peak.max(live_descriptors().unwrap_or_else(|error| {
+            panic!("{mode}: count after open {cycle}, previous peak {peak}: {error}")
+        }));
+        drop(again);
+        after_drop_peak = after_drop_peak.max(live_descriptors().unwrap_or_else(|error| {
+            panic!("{mode}: count after close {cycle}, previous peak {peak}: {error}")
+        }));
+        if cycle % 500 == 0 {
+            if let Some(other) = &mut other {
+                assert_writer_blocked(other, wal);
+            }
+        }
+    }
+    if readonly {
+        // The old handle still has its read-only descriptor and SHARED lock.
+        // The new permission must let a later handle enter a write transaction.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut writer = Database::open(&path).unwrap();
+        writer.query("BEGIN; INSERT INTO t VALUES (2)").unwrap();
+        writer.query("ROLLBACK").unwrap();
+        drop(writer);
+        other = Some(Sqlite3::open(&path));
+    }
+    let mut other = other.unwrap();
+    assert_writer_blocked(&mut other, wal);
+    held.query("ROLLBACK").unwrap();
+    drop(held);
+    assert_eq!(other.run("INSERT INTO t VALUES (3);"), "");
+    assert_eq!(other.run("SELECT a FROM t ORDER BY a;"), "1\n3\n");
+    assert_eq!(other.run("PRAGMA integrity_check;"), "ok\n");
+    drop(other);
+    let after = live_descriptors().unwrap();
+    if descriptor_directory.is_some() {
+        println!(
+            "{mode}: 2000 opens and closes; before {before}, holding {holding}, peak {peak}, after-drop peak {after_drop_peak}, final {after}"
+        );
+        assert!(peak <= 64, "{mode}: too many live descriptors, {peak}");
+        assert!(
+            after_drop_peak <= holding + 4,
+            "{mode}: descriptors accumulate after close, {after_drop_peak}"
+        );
+        assert_eq!(
+            after, before,
+            "{mode}: descriptors remain after the last handle"
+        );
+    } else {
+        println!("{mode}: 2000 opens and closes with the descriptor limit; descriptor counts unavailable on this system");
+    }
+}
+
+#[cfg(unix)]
+fn check_descriptor_churn(mode: &str) {
+    let output = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "ulimit -n 256 || exit 1; exec \"$@\"",
+            "descriptor-child",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "locks::descriptor_churn_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FD_CASE, mode)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{mode}: {stdout}\n{stderr}");
+    println!("{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_repeated_opens_keep_descriptors_bounded() {
+    check_descriptor_churn("delete");
+}
+
+#[cfg(unix)]
+#[test]
+fn wal_repeated_opens_keep_descriptors_bounded() {
+    check_descriptor_churn("wal");
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_repeated_opens_keep_descriptors_bounded() {
+    check_descriptor_churn("readonly");
+}

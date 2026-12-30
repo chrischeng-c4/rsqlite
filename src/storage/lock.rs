@@ -6,7 +6,7 @@
 //! one process do not see each other's locks, and the close of any handle of
 //! a file drops all locks of the process on that file. So the process keeps
 //! one table entry for each file (device and inode). All handles of the file
-//! share the entry, its open file and its lock state.
+//! share the entry, its descriptors and its lock state.
 
 use super::level::Level;
 pub use super::level::ShmByte;
@@ -14,8 +14,10 @@ use crate::error::{Error, Result};
 use nix::errno::Errno;
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use nix::libc;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The pending byte: a read lock on it while a SHARED lock is taken, a write
@@ -50,18 +52,37 @@ enum Held {
 /// The state of one file in this process.
 struct Entry {
     key: (u64, u64),
-    file: Arc<File>,
+    /// One descriptor for each mode: read-only and read-write.
+    files: [Option<Arc<File>>; 2],
     /// The strongest lock that a handle of the process holds.
     level: Level,
     /// The number of handles with SHARED or more.
     shared: usize,
     /// The number of handles that use the entry.
     users: usize,
-    /// Other open files of the same file. A close would drop the locks, so
-    /// they stay open until the entry goes.
+    /// Unexpected duplicate descriptors whose close would drop process locks.
+    /// Keep them until both the database and SHM byte locks are free.
     spare: Vec<File>,
     /// The holders of the lock bytes of a `-shm` file.
     bytes: [ByteState; ShmByte::COUNT],
+}
+
+impl Entry {
+    fn has_locks(&self) -> bool {
+        self.level != Level::None
+            || self
+                .bytes
+                .iter()
+                .any(|state| state.shared != 0 || state.exclusive)
+    }
+
+    /// Closing a duplicate is safe only while the table is locked and no
+    /// database lock or SHM byte lock of this process is still held.
+    fn release_spares(&mut self) {
+        if !self.has_locks() {
+            self.spare.clear();
+        }
+    }
 }
 
 static TABLE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
@@ -134,40 +155,167 @@ fn busy() -> Error {
     Error::Busy("database is locked".to_string())
 }
 
+/// Check the effective access to a path when the platform supports it. Only
+/// permission errors use the existing read-only fallback. Other errors take
+/// the real open path, which preserves the operating system's open error.
+#[cfg(not(any(target_os = "android", target_os = "redox")))]
+fn checked_access(path: &Path, write: bool) -> Option<io::Result<()>> {
+    use nix::fcntl::{AtFlags, AT_FDCWD};
+    use nix::unistd::{faccessat, AccessFlags};
+    let mode = if write {
+        AccessFlags::R_OK | AccessFlags::W_OK
+    } else {
+        AccessFlags::R_OK
+    };
+    access_result(faccessat(AT_FDCWD, path, mode, AtFlags::AT_EACCESS))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "redox")))]
+pub(super) fn access_result(result: nix::Result<()>) -> Option<io::Result<()>> {
+    match result {
+        Ok(()) => Some(Ok(())),
+        Err(error @ (Errno::EACCES | Errno::EPERM)) => {
+            Some(Err(io::Error::from_raw_os_error(error as i32)))
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "redox"))]
+fn checked_access(_: &Path, _: bool) -> Option<io::Result<()>> {
+    None
+}
+
+type AccessCheck = fn(&Path, bool) -> Option<io::Result<()>>;
+
 impl Locked {
-    /// Add `file` to the table of the process. When the table has the file
-    /// already, the handle uses the open file of the table, and `file` stays
-    /// open with the entry.
-    pub fn join(file: File) -> Result<Locked> {
+    /// Open a database or SHM file. Look up its identity before opening an
+    /// additional descriptor. Keep each access mode separate, because a
+    /// read-only handle must never gain write access through the table.
+    pub fn open(path: &Path, create: bool, write: bool) -> io::Result<Locked> {
+        Self::open_with_access(path, create, write, checked_access)
+    }
+
+    /// Open with the platform's effective access check. Tests can give a
+    /// check that is unavailable or that changes the file at the path.
+    pub(super) fn open_with_access(
+        path: &Path,
+        create: bool,
+        write: bool,
+        check: AccessCheck,
+    ) -> io::Result<Locked> {
+        let mut table = table();
+        if let Some(handle) = Self::reuse(&mut table, path, write, check)? {
+            return Ok(handle);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(write)
+            .create(create && write)
+            .open(path)?;
+        Self::attach(&mut table, file, write)
+    }
+
+    /// A cached descriptor still requires permission to open the path now.
+    /// Read the identity again after checking permissions so a path that was
+    /// moved or replaced during the check takes the real open path.
+    fn reuse(
+        table: &mut [Entry],
+        path: &Path,
+        write: bool,
+        check: AccessCheck,
+    ) -> io::Result<Option<Locked>> {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return Ok(None);
+        };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let key = (meta.dev(), meta.ino());
+        let Some(entry) = table.iter_mut().find(|entry| entry.key == key) else {
+            return Ok(None);
+        };
+        // Check even if the requested slot is empty. A denied write to an
+        // inode with a cached read-only descriptor can then reuse that slot.
+        if let Some(access) = check(path, write) {
+            if std::fs::metadata(path).is_ok_and(|meta| (meta.dev(), meta.ino()) == key) {
+                access?;
+                if let Some(file) = &entry.files[usize::from(write)] {
+                    let file = Arc::clone(file);
+                    entry.users += 1;
+                    return Ok(Some(Self::handle(key, file)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Add a file that was already open. The caller holds the table throughout
+    /// the open, identification and release of any duplicate descriptor.
+    fn attach(table: &mut Vec<Entry>, file: File, write: bool) -> io::Result<Locked> {
         let meta = file.metadata()?;
         let key = (meta.dev(), meta.ino());
-        let mut table = table();
-        let shared = match table.iter_mut().find(|e| e.key == key) {
-            Some(entry) => {
-                entry.users += 1;
-                entry.spare.push(file);
-                Arc::clone(&entry.file)
+        let slot = usize::from(write);
+        let shared = if let Some(entry) = table.iter_mut().find(|entry| entry.key == key) {
+            entry.users += 1;
+            if let Some(known) = &entry.files[slot] {
+                let shared = Arc::clone(known);
+                // The path can change between stat and open. A duplicate
+                // descriptor that we did not expect cannot close while any
+                // lock of this process on the inode is held.
+                if entry.has_locks() {
+                    entry.spare.push(file);
+                } else {
+                    drop(file);
+                }
+                shared
+            } else {
+                let shared = Arc::new(file);
+                entry.files[slot] = Some(Arc::clone(&shared));
+                shared
             }
-            None => {
-                let file = Arc::new(file);
-                table.push(Entry {
-                    key,
-                    file: Arc::clone(&file),
-                    level: Level::None,
-                    shared: 0,
-                    users: 1,
-                    spare: Vec::new(),
-                    bytes: [ByteState::default(); ShmByte::COUNT],
-                });
-                file
-            }
+        } else {
+            let file = Arc::new(file);
+            let mut files = [None, None];
+            files[slot] = Some(Arc::clone(&file));
+            table.push(Entry {
+                key,
+                files,
+                level: Level::None,
+                shared: 0,
+                users: 1,
+                spare: Vec::new(),
+                bytes: [ByteState::default(); ShmByte::COUNT],
+            });
+            file
         };
-        Ok(Locked {
+        Ok(Self::handle(key, shared))
+    }
+
+    fn handle(key: (u64, u64), file: Arc<File>) -> Locked {
+        Locked {
             key,
-            file: Some(shared),
+            file: Some(file),
             level: Level::None,
             shm: [Held::No; ShmByte::COUNT],
-        })
+        }
+    }
+
+    /// Test the handling of a file whose access mode was selected by the caller.
+    #[cfg(test)]
+    pub fn join(file: File) -> Result<Locked> {
+        let mut table = table();
+        // The lock tests pass a valid open descriptor.
+        let flags = OFlag::from_bits_truncate(fcntl(&file, FcntlArg::F_GETFL).unwrap());
+        let write = flags & OFlag::O_ACCMODE != OFlag::O_RDONLY;
+        Ok(Self::attach(&mut table, file, write)?)
+    }
+
+    /// The descriptors that must stay open to keep the process locks.
+    #[cfg(test)]
+    pub(super) fn deferred_count(&self) -> usize {
+        let mut table = table();
+        entry(&mut table, self.key).spare.len()
     }
 
     /// The open file.
@@ -286,6 +434,7 @@ impl Locked {
             }
             self.level = Level::None;
         }
+        entry.release_spares();
     }
 
     /// Take a lock on one byte of a `-shm` file, shared or exclusive. A lock
@@ -361,6 +510,7 @@ impl Locked {
         if last {
             let _ = set(self.file(), Kind::Free, byte.offset(), 1);
         }
+        entry.release_spares();
     }
 
     /// True when another handle or another process holds RESERVED or more.
