@@ -40,11 +40,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- Repeated opens of a database and its `-shm` file reuse descriptors on unix
-  platforms with effective access checks. Read-only and read-write handles
-  have separate descriptors. A close keeps the locks of other handles. Where
-  this access check is unavailable, an open still uses the operating system
-  and can keep extra descriptors while locks are held.
+- Repeated opens of a database and its `-shm` file reuse descriptors where
+  the unix lock backend and effective-access checks work. Read-only and
+  read-write handles have separate descriptors. A close keeps the locks of
+  other handles. Where the lock backend works but the access check is
+  unavailable, a new open uses the operating system and can keep extra
+  descriptors while locks are held.
 - A transaction that started before the database file existed could write over
   a database that another program made in that time. Now the change or the
   `COMMIT` gives `Error::Busy`, and the other database stays.
