@@ -347,8 +347,9 @@ impl Locked {
             Level::Exclusive => self.take_exclusive(),
             _ => Ok(()),
         };
-        if result.is_err() {
-            // A SHARED lock of this call does not stay.
+        if result.is_err() && before < Level::Reserved {
+            // A lock of this call does not stay when the handle had no
+            // write lock. From RESERVED, PENDING stays.
             self.unlock(before);
         }
         result
@@ -357,7 +358,7 @@ impl Locked {
     fn take_shared(&mut self) -> Result<()> {
         let mut table = table();
         let entry = entry(&mut table, self.key);
-        if entry.level == Level::Exclusive {
+        if entry.level >= Level::Pending {
             return Err(busy());
         }
         if entry.level == Level::None {
@@ -390,18 +391,23 @@ impl Locked {
     }
 
     /// From SHARED or RESERVED: the write lock on the pending byte, then on
-    /// the shared range. On a busy result the level goes back.
+    /// the shared range. On a busy result the pending byte stays, so no new
+    /// reader starts. [`Locked::lock`] drops it when the handle started below
+    /// RESERVED.
     fn take_exclusive(&mut self) -> Result<()> {
         let mut table = table();
         let entry = entry(&mut table, self.key);
-        if self.level != entry.level || entry.shared > 1 {
-            return Err(busy());
+        if self.level < Level::Pending {
+            if self.level != entry.level {
+                return Err(busy());
+            }
+            if !set(self.file(), Kind::Write, PENDING_BYTE, 1)? {
+                return Err(busy());
+            }
+            entry.level = Level::Pending;
+            self.level = Level::Pending;
         }
-        if !set(self.file(), Kind::Write, PENDING_BYTE, 1)? {
-            return Err(busy());
-        }
-        if !set(self.file(), Kind::Write, SHARED_FIRST, SHARED_SIZE)? {
-            let _ = set(self.file(), Kind::Free, PENDING_BYTE, 1);
+        if entry.shared > 1 || !set(self.file(), Kind::Write, SHARED_FIRST, SHARED_SIZE)? {
             return Err(busy());
         }
         entry.level = Level::Exclusive;

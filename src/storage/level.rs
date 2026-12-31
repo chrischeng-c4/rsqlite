@@ -11,6 +11,8 @@ pub enum Level {
     /// A writer that has not written the database file yet. Readers can
     /// still come.
     Reserved,
+    /// A writer that waits for the readers to end. No new reader can start.
+    Pending,
     /// The writer of the database file. No other program reads.
     Exclusive,
 }
