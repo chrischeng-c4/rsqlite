@@ -797,3 +797,111 @@ fn a_file_replaced_during_the_access_check_uses_its_new_inode() {
     drop(old);
     assert!(other_can_range(&moved, 'w', SHARED_FIRST, SHARED_SIZE));
 }
+
+#[test]
+fn a_busy_exclusive_from_reserved_keeps_pending_until_release() {
+    let dir = TempDir::new("lock-pending-reserved");
+    let path = dir.file("a.db");
+    let mut writer = Locked::join(open(&path)).unwrap();
+    let mut reader = Locked::join(open(&path)).unwrap();
+    let mut newcomer = Locked::join(open(&path)).unwrap();
+
+    // Another handle of the same process holds SHARED.
+    reader.lock(Level::Shared).unwrap();
+    writer.lock(Level::Reserved).unwrap();
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(!other_can_range(&path, 'r', PENDING_BYTE, 1));
+    assert!(is_busy(newcomer.lock(Level::Shared)));
+    assert!(newcomer.reserved_by_other().unwrap());
+    assert!(!writer.reserved_by_other().unwrap());
+
+    // A second busy try keeps PENDING and RESERVED.
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(!other_can_range(&path, 'r', PENDING_BYTE, 1));
+    assert!(is_busy(newcomer.lock(Level::Shared)));
+    writer.lock(Level::Reserved).unwrap();
+
+    // Unlocking back to SHARED frees PENDING and RESERVED.
+    writer.unlock(Level::Shared);
+    assert!(other_can_range(&path, 'r', PENDING_BYTE, 1));
+    newcomer.lock(Level::Shared).unwrap();
+    newcomer.unlock(Level::None);
+
+    // Dropping the writer after a busy EXCLUSIVE also frees PENDING and RESERVED.
+    writer.lock(Level::Reserved).unwrap();
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(!other_can_range(&path, 'r', PENDING_BYTE, 1));
+    assert!(is_busy(newcomer.lock(Level::Shared)));
+    drop(writer);
+    assert!(other_can_range(&path, 'r', PENDING_BYTE, 1));
+    newcomer.lock(Level::Shared).unwrap();
+    drop((reader, newcomer));
+    assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+}
+
+#[test]
+fn a_busy_exclusive_from_reserved_with_other_process_reader_keeps_pending() {
+    let dir = TempDir::new("lock-pending-process");
+    let path = dir.file("a.db");
+    let mut writer = Locked::join(open(&path)).unwrap();
+    let mut newcomer = Locked::join(open(&path)).unwrap();
+
+    let holder = Holder::new(&path, &[('r', SHARED_FIRST, SHARED_SIZE)]);
+    writer.lock(Level::Reserved).unwrap();
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(!other_can_range(&path, 'r', PENDING_BYTE, 1));
+    assert!(is_busy(newcomer.lock(Level::Shared)));
+
+    // Retry while still busy keeps PENDING.
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(!other_can_range(&path, 'r', PENDING_BYTE, 1));
+
+    // When the present reader ends, the next try succeeds.
+    drop(holder);
+    writer.lock(Level::Exclusive).unwrap();
+    assert!(is_busy(newcomer.lock(Level::Shared)));
+    writer.unlock(Level::None);
+    assert!(other_can_range(&path, 'w', PENDING_BYTE, 1));
+    newcomer.lock(Level::Shared).unwrap();
+}
+
+#[test]
+fn a_busy_exclusive_from_none_or_shared_releases_pending() {
+    let dir = TempDir::new("lock-pending-lower");
+    let path = dir.file("a.db");
+    let mut writer = Locked::join(open(&path)).unwrap();
+    let mut reader = Locked::join(open(&path)).unwrap();
+    let mut newcomer = Locked::join(open(&path)).unwrap();
+
+    // From NONE, blocked by another process reader: nothing stays.
+    let holder = Holder::new(&path, &[('r', SHARED_FIRST, SHARED_SIZE)]);
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(other_can_range(&path, 'w', PENDING_BYTE, 1));
+    newcomer.lock(Level::Shared).unwrap();
+    newcomer.unlock(Level::None);
+
+    // From SHARED, blocked by another process reader: SHARED stays, PENDING does not.
+    writer.lock(Level::Shared).unwrap();
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(other_can_range(&path, 'w', PENDING_BYTE, 1));
+    assert!(!other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+    newcomer.lock(Level::Shared).unwrap();
+    newcomer.unlock(Level::None);
+    writer.unlock(Level::None);
+    drop(holder);
+
+    // From NONE, blocked by a handle of this process: nothing stays.
+    reader.lock(Level::Shared).unwrap();
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(other_can_range(&path, 'w', PENDING_BYTE, 1));
+    newcomer.lock(Level::Shared).unwrap();
+    newcomer.unlock(Level::None);
+
+    // From SHARED, blocked by a handle of this process: SHARED stays, PENDING does not.
+    writer.lock(Level::Shared).unwrap();
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(other_can_range(&path, 'w', PENDING_BYTE, 1));
+    newcomer.lock(Level::Shared).unwrap();
+    drop((reader, newcomer, writer));
+    assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+}

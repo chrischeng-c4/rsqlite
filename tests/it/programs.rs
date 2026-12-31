@@ -289,3 +289,99 @@ fn sqlite3_opens_the_file_of_a_killed_rsqlite() {
     assert_eq!(left, 0, "the journal was not put back");
     integrity_ok(&db);
 }
+
+#[test]
+fn a_busy_commit_stops_new_sqlite3_readers_until_commit() {
+    let dir = TempDir::new("programs-pending-commit");
+    let db = database(&dir, 1);
+    let mut reader1 = Sqlite3::open(&db);
+    let mut reader2 = Sqlite3::open(&db);
+    let mut writer = Database::open(&db).unwrap();
+
+    // The first reader holds a read transaction.
+    assert_eq!(reader1.run("BEGIN; SELECT count(*) FROM t;"), "1\n");
+
+    // The writer gets a busy COMMIT and keeps the pending byte.
+    writer.query("BEGIN").unwrap();
+    writer.query("INSERT INTO t(b) VALUES ('new')").unwrap();
+    assert!(is_busy(writer.query("COMMIT")));
+
+    // A new sqlite3 reader gets "database is locked".
+    let out = reader2.run("SELECT count(*) FROM t;");
+    assert!(out.contains("database is locked"), "{out}");
+
+    // A second busy COMMIT keeps the pending byte.
+    assert!(is_busy(writer.query("COMMIT")));
+    let out = reader2.run("SELECT count(*) FROM t;");
+    assert!(out.contains("database is locked"), "{out}");
+
+    // The present reader can end its transaction, then COMMIT works.
+    assert_eq!(reader1.run("SELECT count(*) FROM t;"), "1\n");
+    assert_eq!(reader1.run("COMMIT;"), "");
+    writer.query("COMMIT").unwrap();
+    assert_eq!(reader2.run("SELECT count(*) FROM t;"), "2\n");
+    drop((reader1, reader2, writer));
+    integrity_ok(&db);
+}
+
+#[test]
+fn a_rollback_after_a_busy_commit_lets_new_sqlite3_readers_start() {
+    let dir = TempDir::new("programs-pending-rollback");
+    let db = database(&dir, 1);
+    let mut reader1 = Sqlite3::open(&db);
+    let mut reader2 = Sqlite3::open(&db);
+    let mut writer = Database::open(&db).unwrap();
+
+    assert_eq!(reader1.run("BEGIN; SELECT count(*) FROM t;"), "1\n");
+    writer.query("BEGIN").unwrap();
+    writer.query("INSERT INTO t(b) VALUES ('new')").unwrap();
+    assert!(is_busy(writer.query("COMMIT")));
+    let out = reader2.run("SELECT count(*) FROM t;");
+    assert!(out.contains("database is locked"), "{out}");
+
+    // ROLLBACK frees the pending byte so new readers can start.
+    writer.query("ROLLBACK").unwrap();
+    assert_eq!(reader2.run("SELECT count(*) FROM t;"), "1\n");
+    assert_eq!(reader1.run("COMMIT;"), "");
+    drop((reader1, reader2, writer));
+    integrity_ok(&db);
+}
+
+#[test]
+fn a_dropped_connection_after_a_busy_commit_lets_new_sqlite3_readers_start() {
+    let dir = TempDir::new("programs-pending-drop");
+    let db = database(&dir, 1);
+    let mut reader1 = Sqlite3::open(&db);
+    let mut reader2 = Sqlite3::open(&db);
+    let mut writer = Database::open(&db).unwrap();
+
+    assert_eq!(reader1.run("BEGIN; SELECT count(*) FROM t;"), "1\n");
+    writer.query("BEGIN").unwrap();
+    writer.query("INSERT INTO t(b) VALUES ('new')").unwrap();
+    assert!(is_busy(writer.query("COMMIT")));
+    let out = reader2.run("SELECT count(*) FROM t;");
+    assert!(out.contains("database is locked"), "{out}");
+
+    // Dropping the connection frees the pending byte.
+    drop(writer);
+    assert_eq!(reader2.run("SELECT count(*) FROM t;"), "1\n");
+    assert_eq!(reader1.run("COMMIT;"), "");
+    drop((reader1, reader2));
+    integrity_ok(&db);
+}
+
+#[test]
+fn an_autocommit_busy_write_lets_new_sqlite3_readers_start() {
+    let dir = TempDir::new("programs-pending-autocommit");
+    let db = database(&dir, 1);
+    let mut reader1 = Sqlite3::open(&db);
+    let mut reader2 = Sqlite3::open(&db);
+    let mut writer = Database::open(&db).unwrap();
+
+    assert_eq!(reader1.run("BEGIN; SELECT count(*) FROM t;"), "1\n");
+    assert!(is_busy(writer.query("INSERT INTO t(b) VALUES ('new')")));
+    assert_eq!(reader2.run("SELECT count(*) FROM t;"), "1\n");
+    assert_eq!(reader1.run("COMMIT;"), "");
+    drop((reader1, reader2, writer));
+    integrity_ok(&db);
+}

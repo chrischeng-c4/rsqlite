@@ -32,6 +32,65 @@ fn a_commit_waits_for_the_readers() {
     assert_eq!(format!("{:?}", rows.rows), "[[Integer(2)]]");
 }
 
+#[test]
+fn a_busy_commit_stops_new_readers_of_the_same_process() {
+    let dir = TempDir::new("lock-pending-same-process");
+    let path = dir.file("a.db");
+    let mut reader1 = Database::open(&path).unwrap();
+    reader1.query("CREATE TABLE t(a)").unwrap();
+    let mut reader2 = Database::open(&path).unwrap();
+    let mut writer = Database::open(&path).unwrap();
+
+    reader1.query("BEGIN").unwrap();
+    reader1.query("SELECT * FROM t").unwrap();
+
+    writer.query("BEGIN").unwrap();
+    writer.query("INSERT INTO t VALUES (2)").unwrap();
+    let err = writer.query("COMMIT").unwrap_err();
+    assert_eq!(err.to_string(), "database is locked");
+
+    // A new reader of the same process is stopped.
+    let err = reader2.query("SELECT * FROM t").unwrap_err();
+    assert_eq!(err.to_string(), "database is locked");
+
+    // A second busy COMMIT keeps the pending lock.
+    let err = writer.query("COMMIT").unwrap_err();
+    assert_eq!(err.to_string(), "database is locked");
+    let err = reader2.query("SELECT * FROM t").unwrap_err();
+    assert_eq!(err.to_string(), "database is locked");
+
+    // The first reader can finish, and then COMMIT succeeds.
+    assert!(reader1.query("SELECT * FROM t").unwrap().rows.is_empty());
+    reader1.query("COMMIT").unwrap();
+    writer.query("COMMIT").unwrap();
+
+    let rows = reader2.query("SELECT a FROM t").unwrap();
+    assert_eq!(format!("{:?}", rows.rows), "[[Integer(2)]]");
+}
+
+#[test]
+fn a_rollback_after_a_busy_commit_lets_readers_of_the_same_process_start() {
+    let dir = TempDir::new("lock-pending-same-rollback");
+    let path = dir.file("a.db");
+    let mut reader1 = Database::open(&path).unwrap();
+    reader1.query("CREATE TABLE t(a)").unwrap();
+    let mut reader2 = Database::open(&path).unwrap();
+    let mut writer = Database::open(&path).unwrap();
+
+    reader1.query("BEGIN").unwrap();
+    reader1.query("SELECT * FROM t").unwrap();
+    writer.query("BEGIN").unwrap();
+    writer.query("INSERT INTO t VALUES (2)").unwrap();
+    let err = writer.query("COMMIT").unwrap_err();
+    assert_eq!(err.to_string(), "database is locked");
+    let err = reader2.query("SELECT * FROM t").unwrap_err();
+    assert_eq!(err.to_string(), "database is locked");
+
+    writer.query("ROLLBACK").unwrap();
+    assert!(reader2.query("SELECT * FROM t").unwrap().rows.is_empty());
+    reader1.query("COMMIT").unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_wal_database_that_sqlite3_has_open_is_read_and_written() {
