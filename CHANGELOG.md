@@ -40,6 +40,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- With a rollback journal, a busy `COMMIT` now keeps the pending byte lock
+  until the transaction commits or rolls back, as in SQLite 3.54.1. New
+  readers in the same process or in other programs get `Error::Busy`, so
+  present readers can finish and the next `COMMIT` works.
 - Repeated opens of a database and its `-shm` file reuse descriptors where
   the unix lock backend and effective-access checks work. Read-only and
   read-write handles have separate descriptors. A close keeps the locks of
