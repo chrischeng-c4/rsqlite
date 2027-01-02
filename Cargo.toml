@@ -5,7 +5,7 @@ authors = ["faberline"]
 edition = "2021"
 license = "MIT"
 description = "Experimental: SQLite made again in Rust: an independent, pure Rust reader and writer of the SQLite 3 file format."
-repository = "https://github.com/faberline/rsqlite"
+repository = "https://github.com/chrischeng-c4/rsqlite"
 readme = "README.md"
 
 [lib]
@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 # The file locks of SQLite are byte-range locks (fcntl). The standard library
 # has only whole-file locks, so the unix build uses the safe fcntl API of nix.
-# Desk decision: faberline/rsqlite#240.
+# Desk decision: chrischeng-c4/rsqlite#240.
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["fs"] }
 
