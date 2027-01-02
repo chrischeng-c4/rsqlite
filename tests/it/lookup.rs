@@ -339,6 +339,98 @@ fn missing_rowid_before_overflow_row_reads_only_tree_path() {
 }
 
 #[test]
+fn composite_index_select_and_trigger_keep_index_order() {
+    let dir = TempDir::new("lookup-comp-select");
+    let db = dir.file("sel.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+         CREATE INDEX i ON t(k, b);
+         INSERT INTO t VALUES (1, 5, 9223372036854775807), (2, 5, 1), (3, 5, -1);",
+    )
+    .unwrap();
+    same(
+        &db,
+        &[
+            "SELECT id FROM t WHERE k = 5 LIMIT 1",
+            "SELECT id FROM t WHERE k = 5",
+            "SELECT sum(b) FROM t WHERE k = 5",
+        ],
+    );
+
+    let trig_setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+        CREATE INDEX i ON t(k, b);
+        INSERT INTO t VALUES (1, 5, 9223372036854775807), (2, 5, 1), (3, 5, -1);
+        CREATE TABLE s(x INTEGER);
+        CREATE TABLE log(first_id INTEGER, total INTEGER);
+        CREATE TRIGGER s_ins AFTER INSERT ON s BEGIN
+          INSERT INTO log VALUES (
+            (SELECT id FROM t WHERE k = NEW.x LIMIT 1),
+            (SELECT sum(b) FROM t WHERE k = NEW.x)
+          );
+        END;";
+    let twins = Twins::new("lookup-comp-select-trig", trig_setup);
+    assert!(twins.step("INSERT INTO s VALUES (5)"));
+    twins.compare(&["log"]);
+}
+
+#[test]
+fn missing_rowid_at_end_of_leaf_reads_only_tree_path() {
+    let dir = TempDir::new("lookup-missing-leaf-end");
+    let db_path = dir.file("leaf_end.db");
+    // Build the table and delete row 19 (last row of its leaf) in rsqlite so
+    // the parent keeps separator 19 over the left leaf [1..=18].
+    {
+        let mut db = Database::open(&db_path).unwrap();
+        db.query(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB);
+             INSERT INTO t WITH RECURSIVE q(i) AS
+               (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20001)
+               SELECT i, zeroblob(200) FROM q;
+             DELETE FROM t WHERE id = 19;",
+        )
+        .unwrap();
+    }
+    let mut db = Database::open(&db_path).unwrap();
+    let root_row = db
+        .query("SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 't'")
+        .unwrap();
+    let root_page = match root_row.rows[0][0] {
+        rsqlite::Value::Integer(p) => p as u32,
+        ref other => panic!("unexpected rootpage: {other:?}"),
+    };
+    let max_reads = table_tree_depth(&db_path, root_page) + 1;
+    // Reopen before each statement so each measurement starts with a cold cache.
+    for sql in [
+        "SELECT id FROM t WHERE id = 19",
+        "UPDATE t SET b = x'' WHERE id = 19",
+        "DELETE FROM t WHERE id = 19",
+    ] {
+        let mut cold = Database::open(&db_path).unwrap();
+        let count = reads(&mut cold, sql);
+        assert!(
+            count <= max_reads,
+            "{sql}: read {count} pages, expected <= {max_reads}"
+        );
+    }
+    // Neighbours 18 and 20 are still found within the same bound.
+    for (id, want) in [(18, 18), (20, 20)] {
+        let mut cold = Database::open(&db_path).unwrap();
+        let before = cold.pages_read();
+        let rows = cold
+            .query(&format!("SELECT id FROM t WHERE id = {id}"))
+            .unwrap()
+            .rows;
+        let count = cold.pages_read() - before;
+        assert_eq!(rows, vec![vec![rsqlite::Value::Integer(want)]]);
+        assert!(
+            count <= max_reads,
+            "SELECT id={id}: read {count} pages, expected <= {max_reads}"
+        );
+    }
+}
+
+#[test]
 fn update_moving_a_row_and_index_equality_match_the_reference() {
     let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, e INTEGER, b TEXT);
         CREATE INDEX t_k ON t(k);

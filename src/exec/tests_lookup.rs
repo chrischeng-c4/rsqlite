@@ -504,3 +504,42 @@ fn missing_rowid_does_not_read_next_row_overflow_pages() {
     let count = reads(&mut db, "SELECT id FROM t WHERE id = 77");
     assert!(count <= 3, "missing rowid read {count} pages");
 }
+
+#[test]
+fn composite_index_select_keeps_index_order() {
+    let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+    db.query(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+         CREATE INDEX i ON t(k, b);
+         INSERT INTO t VALUES (1, 5, 9223372036854775807), (2, 5, 1), (3, 5, -1);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM t WHERE k = 5 LIMIT 1")
+            .unwrap()
+            .rows,
+        vec![vec![Value::Integer(3)]]
+    );
+    assert_eq!(
+        db.query("SELECT sum(b) FROM t WHERE k = 5").unwrap().rows,
+        vec![vec![Value::Integer(9_223_372_036_854_775_807)]]
+    );
+}
+
+#[test]
+fn missing_rowid_at_end_of_leaf_does_not_read_right_sibling() {
+    let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+    db.query(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB);
+         INSERT INTO t WITH RECURSIVE q(i) AS
+           (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20001)
+           SELECT i, zeroblob(200) FROM q;
+         DELETE FROM t WHERE id = 19;",
+    )
+    .unwrap();
+    let count = reads(&mut db, "SELECT id FROM t WHERE id = 19");
+    assert!(
+        count <= 4,
+        "missing rowid at end of leaf read {count} pages"
+    );
+}
