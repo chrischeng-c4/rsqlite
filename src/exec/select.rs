@@ -149,16 +149,7 @@ fn sort_key(
         }
         expr => {
             let expanded = expand_aliases(expr, select, tables);
-            let before = aggregates.as_ref().map_or(0, Vec::len);
-            let bound = bind_with(&expanded, tables, aggregates)?;
-            // A term whose aggregates were all folded away is a constant: its
-            // dropped aggregates do not make the query an aggregate query.
-            if let Some(specs) = aggregates {
-                if !has_aggregate_in(&bound, false) {
-                    specs.truncate(before);
-                }
-            }
-            Ok(SortKey::Expr(bound))
+            Ok(SortKey::Expr(bind_with(&expanded, tables, aggregates)?))
         }
     }
 }
@@ -1385,7 +1376,18 @@ fn run_resolved(
             bind_condition(&expanded, tables, &mut aggregates)
         })
         .transpose()?;
-    let specs = aggregates.unwrap_or_default();
+    let mut specs = aggregates.unwrap_or_default();
+    // Folded aggregates alone do not make a query an aggregate query; inside
+    // an aggregate or GROUP BY query they stay so a folded min/max still picks
+    // the row for bare columns, as SQLite does.
+    let uses_agg = exprs.iter().any(|b| has_aggregate_in(b, false))
+        || keys
+            .iter()
+            .any(|k| matches!(k, SortKey::Expr(b) if has_aggregate_in(b, false)))
+        || having.as_ref().is_some_and(|b| has_aggregate_in(b, false));
+    if !uses_agg && select.group_by.is_empty() {
+        specs.clear();
+    }
     // The result columns of the `SELECT` of `EXISTS` never run (see
     // `exists_select`). Their aggregates stay: they decide the rows.
     if select.rows_only {

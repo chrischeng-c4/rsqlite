@@ -52,8 +52,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and otherwise act as constants (`1` and `0`) rather than positional integers
   in `ORDER BY` and `GROUP BY`.
 - `ORDER BY` expressions that wrap a folded aggregate (such as
-  `ORDER BY (count(*) OR 1) + 1`) no longer turn the query into a one-row
-  aggregate query.
+  `ORDER BY (count(*) OR 1) + 1`) no longer turn a non-aggregate query into a
+  one-row aggregate query, while inside an aggregate or `GROUP BY` query a
+  folded `min`/`max` still picks the bare-column row as in SQLite 3.54.1.
 - In a database with UTF-16 text (`UTF-16le` or `UTF-16be`), `SELECT` with
   `WHERE column = literal` on an indexed column returned no rows or failed with
   `database disk image is malformed`, because `IndexCursor` decodes and

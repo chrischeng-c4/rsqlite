@@ -104,21 +104,31 @@ fn order_by_folded_aggregate_inside_expression_keeps_all_rows() {
     let db = dir.file("agg.db");
     reference::exec(
         &db,
-        "CREATE TABLE s(a INTEGER);
-         INSERT INTO s VALUES (3), (1), (2);",
+        "CREATE TABLE s(a INTEGER, b INTEGER);
+         INSERT INTO s VALUES (3, 30), (1, 10), (2, 20);",
     )
     .unwrap();
     same(
         &db,
         &[
             "SELECT a FROM s ORDER BY (count(*) OR 1) + 1",
+            "SELECT a FROM s ORDER BY count(*) OR 1",
+            "SELECT a FROM s ORDER BY (max(a) OR 1) + 1",
+            "SELECT a FROM s ORDER BY max(a) OR 1",
             "SELECT a FROM s ORDER BY -(count(*) AND 0)",
             "SELECT a FROM s ORDER BY coalesce(count(*) OR 1, 0)",
             "SELECT count(*) FROM s ORDER BY (sum(a) OR 1) + 1",
             "SELECT a FROM s GROUP BY a ORDER BY (count(*) OR 1) + 1, a",
             "SELECT count(*) FROM s ORDER BY (count(*) OR 1) + count(*)",
+            // In an aggregate query, a folded min/max in ORDER BY still picks the bare-column row.
+            "SELECT b, min(a) FROM s ORDER BY max(a) OR 1",
+            "SELECT b, min(a) FROM s ORDER BY (max(a) OR 1) + 1",
+            "SELECT b, min(a) FROM s ORDER BY (max(a) AND 0) + 1",
+            "SELECT b FROM s GROUP BY 1 ORDER BY (max(a) OR 1) + 1",
+            "SELECT b, min(a) FROM s ORDER BY (sum(a) OR 1) + 1",
         ],
     );
+    crate::differential::same_error(&db, "SELECT a FROM s HAVING (count(*) OR 1)");
 }
 
 #[test]
@@ -250,33 +260,6 @@ fn known_differences_documented_in_readme_stay_as_described() {
     )
     .unwrap();
     assert_eq!(ref_out, vec![vec![reference::Val::Int(0)]]);
-
-    // 8. Folded min/max in ORDER BY does not pick the bare-column row in rsqlite.
-    let mut s_db = Database::open(dir.file("folded_mm.db")).unwrap();
-    s_db.query(
-        "CREATE TABLE s(a INTEGER, b INTEGER); INSERT INTO s VALUES (3, 30), (1, 10), (2, 20);",
-    )
-    .unwrap();
-    reference::exec(
-        &dir.file("folded_mm_ref.db"),
-        "CREATE TABLE s(a INTEGER, b INTEGER); INSERT INTO s VALUES (3, 30), (1, 10), (2, 20);",
-    )
-    .unwrap();
-    for sql in [
-        "SELECT b, min(a) FROM s ORDER BY max(a) OR 1",
-        "SELECT b, min(a) FROM s ORDER BY (max(a) OR 1) + 1",
-    ] {
-        assert_eq!(
-            s_db.query(sql).unwrap().rows,
-            vec![vec![Value::Integer(10), Value::Integer(1)]],
-            "{sql}"
-        );
-        assert_eq!(
-            reference::query(&dir.file("folded_mm_ref.db"), sql).unwrap(),
-            vec![vec![reference::Val::Int(30), reference::Val::Int(1)]],
-            "{sql}"
-        );
-    }
 }
 
 #[test]
