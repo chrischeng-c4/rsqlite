@@ -436,69 +436,31 @@ fn bound_terms_of<'a>(bound: &'a Bound, out: &mut Vec<&'a Bound>) {
     }
 }
 
-/// True when `bound` reads only sources strictly before `index` (or none)
-/// and can run before earlier `ON` / `WHERE` terms without raising a new error
-/// (for example from `abs(i64::MIN)` or `RAISE`).
-fn reads_only_before(bound: &Bound, tables: &[Table], before_cols: usize, index: usize) -> bool {
+/// True when `bound` cannot raise an error or run a side effect (such as
+/// `RAISE`, `abs(i64::MIN)`, `zeroblob`, or an unsafe subquery). When `before`
+/// is `Some((before_cols, index))`, every column and rowid read must also come
+/// strictly before source `index`.
+fn is_safe_bound(bound: &Bound, tables: &[Table], before: Option<(usize, usize)>) -> bool {
     match bound {
         Bound::Literal(_) | Bound::Outer(..) | Bound::Folded(..) => true,
-        Bound::Column(col) => *col < before_cols,
-        Bound::Rowid(src) => *src < index,
-        Bound::Subquery(Test::Scalar(_), inner) => {
-            safe_scalar_subquery(inner, tables, before_cols, index)
-        }
+        Bound::Column(col) => before.is_none_or(|(before_cols, _)| *col < before_cols),
+        Bound::Rowid(src) => before.is_none_or(|(_, index)| *src < index),
+        Bound::Subquery(Test::Scalar(_), inner) => safe_scalar_subquery(inner, tables, before),
         Bound::Not(inner)
         | Bound::Negate(inner)
         | Bound::BitNot(inner)
         | Bound::Plus(inner)
         | Bound::Cast(_, inner)
-        | Bound::IsTruth { value: inner, .. } => {
-            reads_only_before(inner, tables, before_cols, index)
-        }
+        | Bound::IsTruth { value: inner, .. } => is_safe_bound(inner, tables, before),
         Bound::Compare(_, _, left, right)
         | Bound::And(left, right)
         | Bound::Or(left, right)
         | Bound::Binary(_, left, right) => {
-            reads_only_before(left, tables, before_cols, index)
-                && reads_only_before(right, tables, before_cols, index)
+            is_safe_bound(left, tables, before) && is_safe_bound(right, tables, before)
         }
         Bound::Function(name, args) => {
             function::is_infallible(name)
-                && args
-                    .iter()
-                    .all(|arg| reads_only_before(arg, tables, before_cols, index))
-        }
-        Bound::Aggregate(_)
-        | Bound::Subquery(..)
-        | Bound::Raise(..)
-        | Bound::Pattern { .. }
-        | Bound::Between { .. }
-        | Bound::InList(..)
-        | Bound::Case { .. } => false,
-    }
-}
-
-/// True when `bound` cannot raise an error or run a side effect (such as
-/// `RAISE`, `abs(i64::MIN)`, `zeroblob`, or a subquery).
-fn is_infallible_bound(bound: &Bound) -> bool {
-    match bound {
-        Bound::Literal(_)
-        | Bound::Column(_)
-        | Bound::Rowid(_)
-        | Bound::Outer(..)
-        | Bound::Folded(..) => true,
-        Bound::Not(inner)
-        | Bound::Negate(inner)
-        | Bound::BitNot(inner)
-        | Bound::Plus(inner)
-        | Bound::Cast(_, inner)
-        | Bound::IsTruth { value: inner, .. } => is_infallible_bound(inner),
-        Bound::Compare(_, _, left, right)
-        | Bound::And(left, right)
-        | Bound::Or(left, right)
-        | Bound::Binary(_, left, right) => is_infallible_bound(left) && is_infallible_bound(right),
-        Bound::Function(name, args) => {
-            function::is_infallible(name) && args.iter().all(is_infallible_bound)
+                && args.iter().all(|arg| is_safe_bound(arg, tables, before))
         }
         Bound::Aggregate(_)
         | Bound::Subquery(..)
@@ -511,14 +473,10 @@ fn is_infallible_bound(bound: &Bound) -> bool {
 }
 
 /// True when a scalar subquery with no `FROM`, `WITH`, `WHERE`, `GROUP BY`,
-/// `HAVING`, or `ORDER BY` reads only outer sources before `index` and
-/// contains only infallible expressions.
-fn safe_scalar_subquery(
-    select: &Select,
-    tables: &[Table],
-    before_cols: usize,
-    index: usize,
-) -> bool {
+/// `HAVING`, or `ORDER BY` contains only infallible expressions and, when
+/// `before` is `Some((before_cols, index))`, reads only outer sources before
+/// `index`.
+fn safe_scalar_subquery(select: &Select, tables: &[Table], before: Option<(usize, usize)>) -> bool {
     if select.from.is_some()
         || select.with.is_some()
         || select.where_clause.is_some()
@@ -531,15 +489,15 @@ fn safe_scalar_subquery(
     let [ResultColumn::Expr { expr, .. }] = select.columns.as_slice() else {
         return false;
     };
-    safe_inner_expr(expr, tables, before_cols, index)
+    safe_inner_expr(expr, tables, before)
 }
 
-fn safe_inner_expr(expr: &Expr, tables: &[Table], before_cols: usize, index: usize) -> bool {
+fn safe_inner_expr(expr: &Expr, tables: &[Table], before: Option<(usize, usize)>) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Outer { .. } => true,
         Expr::Column { table, name } => match resolve(table, name, tables) {
-            Ok(Bound::Column(col)) => col < before_cols,
-            Ok(Bound::Rowid(src)) => src < index,
+            Ok(Bound::Column(col)) => before.is_none_or(|(before_cols, _)| col < before_cols),
+            Ok(Bound::Rowid(src)) => before.is_none_or(|(_, index)| src < index),
             _ => false,
         },
         Expr::Not(inner)
@@ -547,19 +505,16 @@ fn safe_inner_expr(expr: &Expr, tables: &[Table], before_cols: usize, index: usi
         | Expr::BitNot(inner)
         | Expr::Plus(inner)
         | Expr::Cast { value: inner, .. }
-        | Expr::IsTruth { value: inner, .. } => safe_inner_expr(inner, tables, before_cols, index),
+        | Expr::IsTruth { value: inner, .. } => safe_inner_expr(inner, tables, before),
         Expr::Compare(_, left, right)
         | Expr::And(left, right)
         | Expr::Or(left, right)
         | Expr::Binary(_, left, right) => {
-            safe_inner_expr(left, tables, before_cols, index)
-                && safe_inner_expr(right, tables, before_cols, index)
+            safe_inner_expr(left, tables, before) && safe_inner_expr(right, tables, before)
         }
         Expr::Function { name, args } => {
             function::is_infallible(&name.to_ascii_lowercase())
-                && args
-                    .iter()
-                    .all(|arg| safe_inner_expr(arg, tables, before_cols, index))
+                && args.iter().all(|arg| safe_inner_expr(arg, tables, before))
         }
         _ => false,
     }
@@ -585,78 +540,98 @@ fn choose_lookup<'a>(
     tables: &'a [Table],
     index: usize,
     columns: &[Range<usize>],
-    link: &Link,
+    links: &[Link],
     filter: &Filter,
     text_encoding: TextEncoding,
 ) -> Option<Lookup<'a>> {
     let table = &tables[index];
     let range = &columns[index];
-    let mut terms = Vec::new();
-    if let Some(on) = &link.on {
-        bound_terms_of(on, &mut terms);
-    }
-    if !link.keep_left {
-        if let Some(each_row) = &filter.each_row {
-            bound_terms_of(each_row, &mut terms);
-        }
-    }
+    let before = Some((range.start, index));
+    let link = &links[index];
     let mut found_index = None;
-    for term in terms {
-        let mut accepted = false;
-        if let Bound::Compare(CompareOp::Eq, conv, left, right) = term {
-            let candidate = match (left.as_ref(), right.as_ref()) {
-                (Bound::Rowid(src), other) | (other, Bound::Rowid(src)) if *src == index => {
-                    Some((None, other))
-                }
-                (Bound::Column(col), other) | (other, Bound::Column(col))
-                    if range.contains(col) =>
-                {
-                    Some((Some(*col - range.start), other))
-                }
-                _ => None,
-            };
-            if let Some((target_side, key)) = candidate {
-                if reads_only_before(key, tables, range.start, index) {
-                    accepted = true;
-                    match target_side.filter(|&pos| table.rowid_alias != Some(pos)) {
-                        None if *conv == Conversion::Numeric => {
-                            return Some(Lookup {
-                                table,
-                                plan: LookupPlan::Rowid,
-                                key: key.clone(),
-                            });
-                        }
-                        Some(pos)
-                            if found_index.is_none() && text_encoding == TextEncoding::Utf8 =>
-                        {
-                            if let Some(idx) = table
-                                .indexes
-                                .iter()
-                                .find(|idx| idx.columns.first() == Some(&pos))
+    let mut scan = |cond: &Bound| -> Option<Option<Lookup<'a>>> {
+        let mut terms = Vec::new();
+        bound_terms_of(cond, &mut terms);
+        for term in terms {
+            let mut accepted = false;
+            if let Bound::Compare(CompareOp::Eq, conv, left, right) = term {
+                let candidate = match (left.as_ref(), right.as_ref()) {
+                    (Bound::Rowid(src), other) | (other, Bound::Rowid(src)) if *src == index => {
+                        Some((None, other))
+                    }
+                    (Bound::Column(col), other) | (other, Bound::Column(col))
+                        if range.contains(col) =>
+                    {
+                        Some((Some(*col - range.start), other))
+                    }
+                    _ => None,
+                };
+                if let Some((target_side, key)) = candidate {
+                    if is_safe_bound(key, tables, before) {
+                        accepted = true;
+                        match target_side.filter(|&pos| table.rowid_alias != Some(pos)) {
+                            None if *conv == Conversion::Numeric => {
+                                return Some(Some(Lookup {
+                                    table,
+                                    plan: LookupPlan::Rowid,
+                                    key: key.clone(),
+                                }));
+                            }
+                            Some(pos)
+                                if found_index.is_none() && text_encoding == TextEncoding::Utf8 =>
                             {
-                                if let Some(affinity) =
-                                    probe_affinity(table.columns[pos].affinity, *conv)
+                                if let Some(idx) = table
+                                    .indexes
+                                    .iter()
+                                    .find(|idx| idx.columns.first() == Some(&pos))
                                 {
-                                    found_index = Some(Lookup {
-                                        table,
-                                        plan: LookupPlan::Index {
-                                            root_page: idx.root_page,
-                                            affinity,
-                                        },
-                                        key: key.clone(),
-                                    });
+                                    if let Some(affinity) =
+                                        probe_affinity(table.columns[pos].affinity, *conv)
+                                    {
+                                        found_index = Some(Lookup {
+                                            table,
+                                            plan: LookupPlan::Index {
+                                                root_page: idx.root_page,
+                                                affinity,
+                                            },
+                                            key: key.clone(),
+                                        });
+                                    }
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
+            // Do not skip an earlier term that can error or run RAISE before the
+            // chosen equality term runs.
+            if !accepted && !is_safe_bound(term, tables, None) {
+                return Some(found_index.take());
+            }
         }
-        // Do not skip an earlier term that can error or run RAISE before the
-        // chosen equality term runs.
-        if !accepted && !is_infallible_bound(term) {
-            return found_index;
+        None
+    };
+    if let Some(on) = &link.on {
+        if let Some(result) = scan(on) {
+            return result;
+        }
+    }
+    // A WHERE lookup runs before any later join's ON clause, so refuse it if
+    // any later ON can error or run RAISE.
+    if !link.keep_left {
+        let later_on_safe = links[index + 1..].iter().all(|later| {
+            later
+                .on
+                .as_ref()
+                .is_none_or(|on| is_safe_bound(on, tables, None))
+        });
+        if later_on_safe {
+            if let Some(each_row) = &filter.each_row {
+                if let Some(result) = scan(each_row) {
+                    return result;
+                }
+            }
         }
     }
     found_index
@@ -1395,7 +1370,7 @@ fn run_resolved(
                         tables,
                         index,
                         &source_columns,
-                        &links[index],
+                        &links,
                         &filter,
                         text_encoding,
                     ) {
@@ -2353,7 +2328,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_only_before_checks_every_bound_variant() {
+    fn is_safe_bound_checks_every_bound_variant() {
         use super::super::compare::Conversion;
         use super::super::pattern::Escape;
         let col0 = || Box::new(Bound::Column(0));
@@ -2363,6 +2338,7 @@ mod tests {
             Table::view("a", &["x".into()], &[Some(Affinity::Integer)]),
             Table::view("t", &["y".into()], &[Some(Affinity::Integer)]),
         ];
+        let before = Some((1, 1));
         let ok = [
             *lit(),
             Bound::Outer(Value::Null, None, None),
@@ -2383,9 +2359,11 @@ mod tests {
             Bound::And(col0(), lit()),
             Bound::Or(col0(), lit()),
             Bound::Binary(BinaryOp::Add, col0(), lit()),
+            Bound::Function("coalesce".into(), vec![*col0(), *lit()]),
         ];
         for bound in ok {
-            assert!(reads_only_before(&bound, &tables, 1, 1), "{bound:?}");
+            assert!(is_safe_bound(&bound, &tables, before), "{bound:?}");
+            assert!(is_safe_bound(&bound, &tables, None), "{bound:?}");
         }
         let col_expr = |table: &str, name: &str| Expr::Column {
             table: Some(table.into()),
@@ -2440,28 +2418,37 @@ mod tests {
                 Box::new(col_expr("a", "x")),
                 Box::new(Expr::Literal(Value::Integer(1))),
             ),
+            Expr::Function {
+                name: "coalesce".into(),
+                args: vec![col_expr("a", "x"), Expr::Literal(Value::Integer(0))],
+            },
         ];
         for expr in inner_ok {
             let bound = Bound::Subquery(Test::Scalar(Some(Affinity::Integer)), scalar(expr));
-            assert!(reads_only_before(&bound, &tables, 1, 1), "{bound:?}");
+            assert!(is_safe_bound(&bound, &tables, before), "{bound:?}");
+            assert!(is_safe_bound(&bound, &tables, None), "{bound:?}");
         }
-        // Rowid of outer source inside scalar subquery is safe; inner source is not.
+        // Rowid/column of outer source inside scalar subquery is safe for both
+        // modes; inner source is safe only when `before` is `None`.
         let mut real_tables = tables.clone();
         real_tables[0].root_page = 2;
         real_tables[1].root_page = 3;
         assert!(safe_scalar_subquery(
             &scalar(col_expr("a", "rowid")),
             &real_tables,
-            1,
-            1
+            before
         ));
         assert!(!safe_scalar_subquery(
             &scalar(col_expr("t", "rowid")),
             &real_tables,
-            1,
-            1
+            before
         ));
-        assert!(!safe_scalar_subquery(&Select::default(), &tables, 1, 1));
+        assert!(safe_scalar_subquery(
+            &scalar(col_expr("t", "rowid")),
+            &real_tables,
+            None
+        ));
+        assert!(!safe_scalar_subquery(&Select::default(), &tables, before));
         assert!(!safe_scalar_subquery(
             &Select {
                 from: Some(crate::sql::FromClause {
@@ -2476,20 +2463,27 @@ mod tests {
                 ..Select::default()
             },
             &tables,
-            1,
-            1
+            before
         ));
         assert!(!safe_scalar_subquery(
             &scalar(col_expr("t", "y")),
             &tables,
-            1,
-            1
+            before
+        ));
+        assert!(safe_scalar_subquery(
+            &scalar(col_expr("t", "y")),
+            &tables,
+            None
         ));
         assert!(!safe_scalar_subquery(
             &scalar(col_expr("nope", "y")),
             &tables,
-            1,
-            1
+            before
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(col_expr("nope", "y")),
+            &tables,
+            None
         ));
         assert!(!safe_scalar_subquery(
             &scalar(Expr::Function {
@@ -2497,19 +2491,25 @@ mod tests {
                 args: vec![col_expr("a", "x")],
             }),
             &tables,
-            1,
-            1
+            before
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(Expr::Function {
+                name: "abs".into(),
+                args: vec![col_expr("a", "x")],
+            }),
+            &tables,
+            None
         ));
         assert!(!safe_scalar_subquery(
             &scalar(Expr::Exists(Box::default())),
             &tables,
-            1,
-            1
+            before
         ));
-        assert!(!reads_only_before(&col1(), &tables, 1, 1));
-        assert!(is_infallible_bound(&col1()));
-        assert!(!reads_only_before(&Bound::Rowid(1), &tables, 1, 1));
-        assert!(is_infallible_bound(&Bound::Rowid(1)));
+        assert!(!is_safe_bound(&col1(), &tables, before));
+        assert!(is_safe_bound(&col1(), &tables, None));
+        assert!(!is_safe_bound(&Bound::Rowid(1), &tables, before));
+        assert!(is_safe_bound(&Bound::Rowid(1), &tables, None));
         let bad = [
             Bound::Aggregate(0),
             Bound::Subquery(Test::Exists, Box::default()),
@@ -2536,32 +2536,8 @@ mod tests {
             Bound::Function("abs".into(), vec![*col0()]),
         ];
         for bound in bad {
-            assert!(!reads_only_before(&bound, &tables, 1, 1), "{bound:?}");
-            assert!(!is_infallible_bound(&bound), "{bound:?}");
-        }
-        let infallible = [
-            *lit(),
-            Bound::Not(col0()),
-            Bound::Negate(col0()),
-            Bound::BitNot(col0()),
-            Bound::Plus(col0()),
-            Bound::Cast(Affinity::Integer, col0()),
-            Bound::IsTruth {
-                negated: false,
-                value: col0(),
-                truth: true,
-            },
-            Bound::Compare(CompareOp::Eq, Conversion::None, col0(), col1()),
-            Bound::And(col0(), col1()),
-            Bound::Or(col0(), col1()),
-            Bound::Binary(BinaryOp::Add, col0(), col1()),
-            Bound::Function("coalesce".into(), vec![*col0(), *col1()]),
-            Bound::Rowid(1),
-            Bound::Outer(Value::Null, None, None),
-            Bound::Folded(Value::Integer(0), col1()),
-        ];
-        for bound in infallible {
-            assert!(is_infallible_bound(&bound), "{bound:?}");
+            assert!(!is_safe_bound(&bound, &tables, before), "{bound:?}");
+            assert!(!is_safe_bound(&bound, &tables, None), "{bound:?}");
         }
     }
 }

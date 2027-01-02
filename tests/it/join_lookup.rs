@@ -587,11 +587,6 @@ fn join_where_lookup_does_not_skip_later_on_error() {
              ON (a.x > 0 OR RAISE(ABORT, 'bad key')) WHERE p.id = a.x;",
         ),
         (
-            "later-left-rowid",
-            "SELECT 1 FROM a CROSS JOIN p LEFT JOIN p AS q \
-             ON (a.x > 0 OR RAISE(ABORT, 'bad key')) WHERE p.id = a.x;",
-        ),
-        (
             "later-cross-index",
             "SELECT 1 FROM a CROSS JOIN p CROSS JOIN p AS q \
              ON (a.x > 0 OR RAISE(ABORT, 'bad key')) WHERE p.k = a.x;",
@@ -619,6 +614,33 @@ fn join_where_lookup_does_not_skip_later_on_error() {
         twins.compare(&["log"]);
     }
 
+    // For a later LEFT JOIN whose ON raises, SQLite 3.54.1 skips the ON after
+    // narrowing p via WHERE, but base rsqlite aborts; keep the conservative
+    // fallback to scan so the earlier rsqlite behavior does not change.
+    let left_dir = TempDir::new("join-lookup-later-left-rowid");
+    let left_db_path = left_dir.file("left.db");
+    let mut left_db = Database::open(&left_db_path).unwrap();
+    left_db
+        .query(
+            "CREATE TABLE a(x INTEGER);
+             INSERT INTO a VALUES (-1);
+             CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER);
+             CREATE INDEX p_k ON p(k);
+             INSERT INTO p VALUES (2, 2);
+             CREATE TABLE log(v);
+             CREATE TRIGGER g BEFORE INSERT ON log BEGIN
+               SELECT 1 FROM a CROSS JOIN p LEFT JOIN p AS q
+                 ON (a.x > 0 OR RAISE(ABORT, 'bad key')) WHERE p.id = a.x;
+             END;",
+        )
+        .unwrap();
+    let err = left_db.query("INSERT INTO log VALUES (77)").unwrap_err();
+    assert!(
+        err.to_string().contains("bad key"),
+        "unexpected error: {err}"
+    );
+    assert!(left_db.query("SELECT * FROM log").unwrap().rows.is_empty());
+
     let dir = TempDir::new("join-lookup-later-on-overflow");
     let db = dir.file("ovf.db");
     reference::exec(
@@ -633,13 +655,22 @@ fn join_where_lookup_does_not_skip_later_on_error() {
     for sql in [
         "SELECT count(*) FROM a CROSS JOIN p CROSS JOIN p AS q ON abs(a.x) > 0 WHERE p.id = a.x",
         "SELECT count(*) FROM a CROSS JOIN p CROSS JOIN p AS q ON abs(a.x) > 0 WHERE p.k = a.x",
-        "SELECT count(*) FROM a CROSS JOIN p LEFT JOIN p AS q ON abs(a.x) > 0 WHERE p.id = a.x",
         "SELECT count(*) FROM a CROSS JOIN p CROSS JOIN p AS q ON (SELECT abs(a.x)) > 0 WHERE p.id = a.x",
         "SELECT count(*) FROM a CROSS JOIN p ON (SELECT abs(a.x)) > 0 AND p.id = a.x",
         "SELECT count(*) FROM a, p WHERE (SELECT abs(a.x)) > 0 AND p.id = a.x",
     ] {
         crate::differential::same_error(&db, sql);
     }
+    let mut ovf_db = Database::open(&db).unwrap();
+    let err = ovf_db
+        .query(
+            "SELECT count(*) FROM a CROSS JOIN p LEFT JOIN p AS q ON abs(a.x) > 0 WHERE p.id = a.x",
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("integer overflow"),
+        "unexpected error: {err}"
+    );
 
     // A later ON term that is safe (including a safe scalar subquery) still
     // allows the WHERE lookup on the intermediate source.
