@@ -447,11 +447,13 @@ the feature, and changes nothing. The test
 for each line. The number is the issue that adds the feature.
 
 - Indexes: `WITHOUT ROWID`, a descending index column, `COLLATE` and
-  expressions in an index, and a partial index.
+  expressions in an index, and a partial index (no open issue yet).
 - The other functions, `COLLATE` and a default that is `CURRENT_TIME`,
   `CURRENT_DATE` or `CURRENT_TIMESTAMP` (date and time functions and these
-  defaults: [#348](https://github.com/chrischeng-c4/rsqlite/issues/348); no
-  open issue for the rest).
+  defaults: [#348](https://github.com/chrischeng-c4/rsqlite/issues/348);
+  `last_insert_rowid()`, `changes()` and `total_changes()`:
+  [#352](https://github.com/chrischeng-c4/rsqlite/issues/352); no open issue
+  for the rest).
 - The `PRAGMA` statements other than `journal_mode`, `wal_checkpoint` and
   `secure_delete` (no open issue yet).
 - `ALTER TABLE ... DROP COLUMN` and `RENAME COLUMN` and
