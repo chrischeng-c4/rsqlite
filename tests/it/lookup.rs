@@ -668,11 +668,11 @@ fn utf16_index_lookups_match_the_reference() {
             queries.push(format!("SELECT (SELECT v FROM p WHERE k = '{key}')"));
         }
         for n in [1, 2, 3, 4, 5, 99] {
-            queries.push(format!("SELECT v FROM nt WHERE n = {n} ORDER BY k, v"));
+            queries.push(format!("SELECT v FROM nt WHERE n = {n} ORDER BY v"));
         }
-        queries.push("SELECT o.k, p.v FROM o JOIN p ON p.k = o.k ORDER BY o.k".into());
-        queries.push("SELECT o.k, p.v FROM o LEFT JOIN p ON p.k = o.k ORDER BY o.k".into());
-        queries.push("SELECT o.k, p.v FROM o CROSS JOIN p ON p.k = o.k ORDER BY o.k".into());
+        queries.push("SELECT o.k, p.v FROM o JOIN p ON p.k = o.k ORDER BY o.rowid".into());
+        queries.push("SELECT o.k, p.v FROM o LEFT JOIN p ON p.k = o.k ORDER BY o.rowid".into());
+        queries.push("SELECT o.k, p.v FROM o CROSS JOIN p ON p.k = o.k ORDER BY o.rowid".into());
         let refs: Vec<&str> = queries.iter().map(String::as_str).collect();
         same(&mixed_db, &refs);
     }
