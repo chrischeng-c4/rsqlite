@@ -263,6 +263,9 @@ impl Sqlite3 {
             .stderr(writer)
             .spawn()
             .unwrap();
+        // Drop the parent's pipe write ends so `sqlite.run` sees EOF if the
+        // child exits before answering.
+        drop(command);
         let input = child.stdin.take().unwrap();
         let mut sqlite = Sqlite3 {
             child,
