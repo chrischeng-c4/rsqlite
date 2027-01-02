@@ -1377,10 +1377,10 @@ fn run_resolved(
         })
         .transpose()?;
     let mut specs = aggregates.unwrap_or_default();
-    // Folded aggregates alone do not make a query an aggregate query; inside
-    // an aggregate or GROUP BY query they stay so a folded min/max still picks
-    // the row for bare columns, as SQLite does.
-    let uses_agg = exprs.iter().any(|b| has_aggregate_in(b, false))
+    // Folded aggregates in ORDER BY (or HAVING) alone do not make a query an
+    // aggregate query; inside an aggregate or GROUP BY query they stay so a
+    // folded min/max still picks the row for bare columns, as SQLite does.
+    let uses_agg = exprs.iter().any(has_aggregate)
         || keys
             .iter()
             .any(|k| matches!(k, SortKey::Expr(b) if has_aggregate_in(b, false)))
