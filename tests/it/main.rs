@@ -48,6 +48,7 @@ mod property;
 mod public_api;
 mod raise;
 mod random;
+mod rare_expr;
 mod reference;
 mod returning;
 mod schema_name;
