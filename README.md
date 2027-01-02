@@ -136,7 +136,7 @@ A statement text can have more than one statement, with `;` between them.
     `'A'` are not equal to each other or to a number, and text compares as in the reference
     version (case sensitive). It works with `*`, expressions, `ORDER BY`, `LIMIT` and `OFFSET`,
     on an empty table, with no `FROM`, and over a join.
-  - One table: `WHERE rowid = literal` (also with the name of the `INTEGER PRIMARY KEY` column) seeks one path of the table B-tree, and `WHERE col = literal` (or such a term inside `AND`) on the first column of an index reads only the matching rows through the index. This holds for `SELECT`, `UPDATE`, `DELETE` and trigger bodies.
+  - One table: `WHERE rowid = literal` (also with the name of the `INTEGER PRIMARY KEY` column, including `NULL`) seeks one path of the table B-tree, and `WHERE col = literal` (or such a term inside `AND`) with a non-NULL literal on the first column of an index reads only the matching rows through the index. A `WHERE col = NULL` on an ordinary index scans the table. This holds for `SELECT`, `UPDATE`, `DELETE` and trigger bodies.
   - The aggregate functions `count`, `sum`, `total`, `avg`, `min`, `max` and
     `group_concat` with one argument (`group_concat` also with a separator),
     or `count(*)`. `DISTINCT` is allowed before the argument
@@ -483,7 +483,7 @@ The library can read an index B-tree (`IndexCursor`), insert a key in it
 `INSERT`, `DELETE` and `UPDATE` keep each index of `CREATE INDEX` correct, and
 the automatic index of each `UNIQUE` and `PRIMARY KEY` that is not the rowid
 (`sqlite_autoindex_<table>_<n>`). A table with an index that rsqlite cannot read (for example an index on an
-expression) is read-only. `SELECT`, `UPDATE`, `DELETE` and trigger bodies on one table seek the table B-tree for `WHERE rowid = literal` (also with the name of the `INTEGER PRIMARY KEY` column) and use an index for `WHERE col = literal` (and for such a term inside `AND`) when `col` is the first column of an index; other queries read the whole table.
+expression) is read-only. `SELECT`, `UPDATE`, `DELETE` and trigger bodies on one table seek the table B-tree for `WHERE rowid = literal` (also with the name of the `INTEGER PRIMARY KEY` column, including `NULL`) and use an index for `WHERE col = literal` (and for such a term inside `AND`) with a non-NULL literal when `col` is the first column of an index; `WHERE col = NULL` on an ordinary index and other queries read the whole table.
 
 ## Known differences from SQLite 3.54.1
 

@@ -81,6 +81,10 @@ pub(super) fn index_rows(
         rowids.push(rowid);
     }
 
+    // A composite index orders rows with equal first-column keys by the later
+    // index columns, not by rowid. Sort rowids so callers keep rowid order.
+    rowids.sort_unstable();
+
     let mut rows = Vec::with_capacity(rowids.len());
     for rowid in rowids {
         let Some(row) = fetch_row(pager, table, rowid)? else {
@@ -97,12 +101,9 @@ pub(super) fn index_rows(
 fn fetch_row(pager: &mut Pager, table: &Table, rowid: i64) -> Result<Option<(i64, Vec<Value>)>> {
     let mut cursor = TableCursor::new(table.root_page);
     cursor.seek(pager, rowid)?;
-    let Some((found, payload)) = cursor.next_row(pager)? else {
+    let Some(payload) = cursor.next_row_at(pager, rowid)? else {
         return Ok(None);
     };
-    if found != rowid {
-        return Ok(None);
-    }
     let encoding = pager.header().text_encoding;
     let values = table.row(rowid, decode_record(&payload, encoding)?)?;
     Ok(Some((rowid, values)))

@@ -123,6 +123,21 @@ impl TableCursor {
 
     /// The next row: its rowid and its payload. `None` after the last row.
     pub fn next_row(&mut self, pager: &mut Pager) -> Result<Option<(i64, Vec<u8>)>> {
+        self.step(pager, None)
+    }
+
+    /// The next row's payload only when its rowid equals `rowid`. If the
+    /// cursor is at another rowid or past the end, no payload or overflow
+    /// page is read and `Ok(None)` is returned.
+    pub fn next_row_at(&mut self, pager: &mut Pager, rowid: i64) -> Result<Option<Vec<u8>>> {
+        Ok(self.step(pager, Some(rowid))?.map(|(_, payload)| payload))
+    }
+
+    fn step(
+        &mut self,
+        pager: &mut Pager,
+        only_rowid: Option<i64>,
+    ) -> Result<Option<(i64, Vec<u8>)>> {
         if !self.started {
             self.started = true;
             self.push(pager, self.root)?;
@@ -132,6 +147,9 @@ impl TableCursor {
             frame.next += 1;
             let child = match &frame.page {
                 TablePage::Leaf(cells) => match cells.get(index) {
+                    Some(cell) if only_rowid.is_some_and(|want| cell.rowid != want) => {
+                        return Ok(None);
+                    }
                     Some(cell) => return Ok(Some((cell.rowid, read_payload(pager, cell)?))),
                     None => None,
                 },
