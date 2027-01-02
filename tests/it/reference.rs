@@ -250,20 +250,31 @@ const DONE: &str = "-- sqlite3 done --";
 
 impl Sqlite3 {
     pub fn open(db: &Path) -> Sqlite3 {
+        let mut command = Command::new(program());
+        command.arg(db);
+        Self::open_command(command)
+    }
+
+    pub fn open_command(mut command: Command) -> Sqlite3 {
         let (reader, writer) = std::io::pipe().unwrap();
-        let mut child = Command::new(program())
-            .arg(db)
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(writer.try_clone().unwrap())
             .stderr(writer)
             .spawn()
             .unwrap();
         let input = child.stdin.take().unwrap();
-        Sqlite3 {
+        let mut sqlite = Sqlite3 {
             child,
             input,
             output: BufReader::new(reader),
-        }
+        };
+        // Wait until the program has started and answered one command. At its
+        // start, sqlite3 3.54.1 takes a read lock on the pending byte for a
+        // short time; a COMMIT in that time misses the pending byte.
+        let out = sqlite.run("");
+        assert_eq!(out, "", "sqlite3 wrote output at startup: {out}");
+        sqlite
     }
 
     /// Run `sql` and return its output and its error lines.

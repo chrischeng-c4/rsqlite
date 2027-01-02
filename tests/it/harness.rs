@@ -162,6 +162,32 @@ fn bad_output_is_an_error() {
     assert_eq!(format!("{}", Val::Int(1)), "Int(1)");
 }
 
+#[cfg(unix)]
+#[test]
+fn sqlite3_open_waits_for_one_command() {
+    let dir = TempDir::new("open-waits");
+    let marker = dir.file("answered");
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(
+            "while IFS= read -r line; do \
+               case \"$line\" in \
+                 .quit) exit 0 ;; \
+                 \".print '-- sqlite3 done --'\") \
+                   printf 'ready\\n' > \"$1\"; \
+                   printf '%s\\n' '-- sqlite3 done --' ;; \
+               esac; \
+             done",
+        )
+        .arg("sh")
+        .arg(&marker);
+    let sqlite = reference::Sqlite3::open_command(command);
+    let answered = marker.exists();
+    drop(sqlite);
+    assert!(answered, "Sqlite3::open returned before the first command");
+}
+
 #[test]
 fn a_temp_dir_is_removed_on_drop() {
     let path = {
