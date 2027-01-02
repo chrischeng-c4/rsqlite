@@ -119,9 +119,13 @@ impl Resolver<'_> {
             .height
             .get_or_insert_with(|| subquery_height(self.select));
         let pager = &mut *self.pager;
+        #[cfg(test)]
+        let probe_guard = super::outer::begin_probe(&frame);
         let ran = self.cx.tall(height, |cx| {
             cx.level(|cx| run_select_typed(pager, inner, cx, Some(&frame)))
         });
+        #[cfg(test)]
+        let actual_reads = super::outer::end_probe(probe_guard);
         let (result, types) = match ran {
             // A `RAISE` in the subquery: SQLite runs a subquery only when
             // its value is needed, so it runs again for each row that needs
@@ -138,6 +142,13 @@ impl Resolver<'_> {
             }
             outcome => outcome?,
         };
+        #[cfg(test)]
+        if let Some(actual) = actual_reads {
+            let schema = crate::schema::read_schema(pager).unwrap();
+            let predicted =
+                super::outer::outer_reads(&schema, inner, self.tables, self.cx.withs()).unwrap();
+            assert_eq!(predicted, actual, "outer_reads mismatch for {inner:?}");
+        }
         Ok(Probe {
             affinity: types.first().and_then(|column| column.affinity),
             result,

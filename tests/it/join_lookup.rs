@@ -614,9 +614,9 @@ fn join_where_lookup_does_not_skip_later_on_error() {
         twins.compare(&["log"]);
     }
 
-    // For a later LEFT JOIN whose ON raises, SQLite 3.54.1 skips the ON after
-    // narrowing p via WHERE, but base rsqlite aborts; keep the conservative
-    // fallback to scan so the earlier rsqlite behavior does not change.
+    // Since join condition placement (#362), WHERE p.id = a.x runs on p before
+    // entering the later LEFT JOIN q, so q's ON is skipped for non-matching p
+    // rows — matching SQLite 3.54.1.
     let left_dir = TempDir::new("join-lookup-later-left-rowid");
     let left_db_path = left_dir.file("left.db");
     let mut left_db = Database::open(&left_db_path).unwrap();
@@ -634,12 +634,11 @@ fn join_where_lookup_does_not_skip_later_on_error() {
              END;",
         )
         .unwrap();
-    let err = left_db.query("INSERT INTO log VALUES (77)").unwrap_err();
-    assert!(
-        err.to_string().contains("bad key"),
-        "unexpected error: {err}"
+    left_db.query("INSERT INTO log VALUES (77)").unwrap();
+    assert_eq!(
+        left_db.query("SELECT * FROM log").unwrap().rows,
+        vec![vec![rsqlite::Value::Integer(77)]]
     );
-    assert!(left_db.query("SELECT * FROM log").unwrap().rows.is_empty());
 
     let dir = TempDir::new("join-lookup-later-on-overflow");
     let db = dir.file("ovf.db");
@@ -661,15 +660,9 @@ fn join_where_lookup_does_not_skip_later_on_error() {
     ] {
         crate::differential::same_error(&db, sql);
     }
-    let mut ovf_db = Database::open(&db).unwrap();
-    let err = ovf_db
-        .query(
-            "SELECT count(*) FROM a CROSS JOIN p LEFT JOIN p AS q ON abs(a.x) > 0 WHERE p.id = a.x",
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("integer overflow"),
-        "unexpected error: {err}"
+    same(
+        &db,
+        &["SELECT count(*) FROM a CROSS JOIN p LEFT JOIN p AS q ON abs(a.x) > 0 WHERE p.id = a.x"],
     );
 
     // A later ON term that is safe (including a safe scalar subquery) still
@@ -878,7 +871,10 @@ fn unindexed_or_unsafe_key_equality_runs_before_other_table_terms() {
 
 #[test]
 fn outer_term_raise_stops_same_writes_as_reference() {
-    for (label, inner_row) in [("hit", "INSERT INTO b VALUES (1, 10);"), ("miss", "")] {
+    for (label, inner_row) in [
+        ("hit", "INSERT INTO b VALUES (1, 10);"),
+        ("miss", "INSERT INTO b VALUES (2, 20);"),
+    ] {
         let setup = format!(
             "CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER);
              CREATE TABLE b(id INTEGER PRIMARY KEY, y INTEGER);

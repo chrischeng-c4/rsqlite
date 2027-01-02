@@ -11,6 +11,7 @@ use super::expr::{
 };
 use super::function;
 use super::lookup::{index_rows, lookup_rows, LookupPlan};
+use super::outer::{outer_reads, OuterRead};
 use super::table::Table;
 use super::view::view_rows;
 use super::with::{common_table, ColumnType, Context};
@@ -431,12 +432,22 @@ fn read_rows(pager: &mut Pager, table: &Table) -> Result<Rows> {
     Ok(rows)
 }
 
+#[cfg(test)]
+thread_local! {
+    static COUNT_AFTER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static COUNT_INNER: Cell<usize> = const { Cell::new(0) };
+}
+
 /// How a source joins the sources before it.
 struct Link {
     /// The condition that a row of this source must pass, with the sources
-    /// before it. For an inner join, this is its `ON` when the `ON` names no
-    /// source to its right; else the `ON` is part of the filter.
+    /// before it, inside this source's match loop (for a `LEFT`, `RIGHT`, or
+    /// `FULL` join, or an inner join when a `RIGHT`/`FULL` join is in `FROM`).
     on: Option<Bound>,
+    /// Terms of `WHERE` and inner/cross `ON` clauses placed at this source.
+    /// They run once per row produced by this source (after any `LEFT JOIN`
+    /// NULL-padding decision), before the next source is read.
+    after: Option<Bound>,
     /// `LEFT` or `FULL`: a combination of the sources before it with no
     /// matching row gives one row, with NULLs for this source.
     keep_left: bool,
@@ -449,17 +460,23 @@ impl Link {
     fn inner(on: Option<Bound>) -> Link {
         Link {
             on,
+            after: None,
             keep_left: false,
             keep_right: false,
         }
     }
 }
 
-/// A source of a join: rows loaded once, or a lookup run for each outer row.
+/// A source of a join: rows loaded once, a table loaded lazily on first need,
+/// or a lookup run for each outer row.
 enum Source<'a> {
     Rows(Rows),
+    Lazy(&'a Table),
     Lookup(Lookup<'a>),
 }
+
+/// Fetches the rows of a `Lazy` source without holding a borrow on the pager.
+type RunRead<'a> = &'a dyn Fn(&Table) -> Result<Rows>;
 
 /// A rowid or index lookup for an inner table of a join.
 struct Lookup<'a> {
@@ -480,6 +497,168 @@ fn bound_terms_of<'a>(bound: &'a Bound, out: &mut Vec<&'a Bound>) {
         }
         other => out.push(other),
     }
+}
+
+/// Split a top-level `AND` chain into owned terms in written order.
+fn split_bound_terms(bound: Bound, out: &mut Vec<Bound>) {
+    match bound {
+        Bound::And(left, right) => {
+            split_bound_terms(*left, out);
+            split_bound_terms(*right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn join_and(terms: Vec<Bound>) -> Option<Bound> {
+    terms
+        .into_iter()
+        .reduce(|left, right| Bound::And(Box::new(left), Box::new(right)))
+}
+
+/// Return the highest source index read by `bound`, or `None` if it reads no
+/// column or rowid of `tables`. Uses `outer_reads` for correlated subqueries.
+fn bound_max_source(
+    bound: &Bound,
+    schema: &[SchemaEntry],
+    tables: &[Table],
+    columns: &[Range<usize>],
+    cx: &Context,
+) -> Option<usize> {
+    let merge = |a: Option<usize>, b: Option<usize>| match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    };
+    let rec = |inner: &Bound| bound_max_source(inner, schema, tables, columns, cx);
+    match bound {
+        Bound::Literal(_) | Bound::Outer(..) | Bound::Folded(..) | Bound::Aggregate(_) => None,
+        Bound::Column(col) => columns.iter().position(|range| range.contains(col)),
+        Bound::Rowid(src) => Some(*src),
+        Bound::Subquery(test, select) => {
+            let mut max = match test {
+                Test::In(_, _, value, _) => rec(value),
+                Test::Scalar(_) | Test::Exists => None,
+            };
+            if let Ok(reads) = outer_reads(schema, select, tables, cx.withs()) {
+                for read in reads {
+                    let src = match read {
+                        OuterRead::Column(col) => {
+                            columns.iter().position(|range| range.contains(&col))
+                        }
+                        OuterRead::Rowid(src) => Some(src),
+                    };
+                    max = merge(max, src);
+                }
+            }
+            max
+        }
+        Bound::Not(inner)
+        | Bound::Negate(inner)
+        | Bound::BitNot(inner)
+        | Bound::Plus(inner)
+        | Bound::Cast(_, inner)
+        | Bound::IsTruth { value: inner, .. } => rec(inner),
+        Bound::Compare(_, _, left, right)
+        | Bound::And(left, right)
+        | Bound::Or(left, right)
+        | Bound::Binary(_, left, right) => merge(rec(left), rec(right)),
+        Bound::Pattern { value, pattern, .. } => merge(rec(value), rec(pattern)),
+        Bound::Between {
+            value, low, high, ..
+        } => merge(merge(rec(value), rec(&low.1)), rec(&high.1)),
+        Bound::InList(_, _, value, items) => {
+            let mut max = rec(value);
+            for item in items {
+                max = merge(max, rec(item));
+            }
+            max
+        }
+        Bound::Case {
+            base,
+            branches,
+            otherwise,
+        } => {
+            let mut max = base.as_deref().and_then(rec);
+            for (_, when, then) in branches {
+                max = merge(merge(max, rec(when)), rec(then));
+            }
+            if let Some(o) = otherwise {
+                max = merge(max, rec(o));
+            }
+            max
+        }
+        Bound::Function(_, args) => {
+            let mut max = None;
+            for arg in args {
+                max = merge(max, rec(arg));
+            }
+            max
+        }
+        Bound::Raise(_, message) => message.as_deref().and_then(rec),
+    }
+}
+
+/// If `term` is a rowid or index first-column equality whose key is safe and
+/// reads only sources strictly before `index`, return `(plan_hint, key)`.
+/// `None` for the column side means rowid (or its alias).
+fn safe_key_candidate<'a>(
+    term: &'a Bound,
+    tables: &[Table],
+    columns: &[Range<usize>],
+    index: usize,
+) -> Option<(Option<(u32, Affinity)>, &'a Bound)> {
+    let Bound::Compare(CompareOp::Eq, conv, left, right) = term else {
+        return None;
+    };
+    let table = &tables[index];
+    let range = &columns[index];
+    let before = Some((range.start, index));
+    let (target_side, key) = match (left.as_ref(), right.as_ref()) {
+        (Bound::Rowid(src), other) | (other, Bound::Rowid(src)) if *src == index => (None, other),
+        (Bound::Column(col), other) | (other, Bound::Column(col)) if range.contains(col) => {
+            (Some(*col - range.start), other)
+        }
+        _ => return None,
+    };
+    if !is_safe_bound(key, tables, before) {
+        return None;
+    }
+    match target_side.filter(|&pos| table.rowid_alias != Some(pos)) {
+        None if *conv == Conversion::Numeric => Some((None, key)),
+        Some(pos) => {
+            let idx = table
+                .indexes
+                .iter()
+                .find(|idx| idx.columns.first() == Some(&pos))?;
+            let affinity = probe_affinity(table.columns[pos].affinity, *conv)?;
+            Some((Some((idx.root_page, affinity)), key))
+        }
+        _ => None,
+    }
+}
+
+/// Move safe rowid equalities, then safe index equalities, ahead of the other
+/// terms of a table when no lookup was chosen (rule 2).
+fn promote_key_terms(
+    terms: Vec<Bound>,
+    tables: &[Table],
+    columns: &[Range<usize>],
+    index: usize,
+) -> Vec<Bound> {
+    let mut rowid = Vec::new();
+    let mut indexed = Vec::new();
+    let mut rest = Vec::new();
+    for term in terms {
+        match safe_key_candidate(&term, tables, columns, index) {
+            Some((None, _)) => rowid.push(term),
+            Some((Some(_), _)) => indexed.push(term),
+            None => rest.push(term),
+        }
+    }
+    rowid.extend(indexed);
+    rowid.extend(rest);
+    rowid
 }
 
 /// True when `bound` cannot raise an error or run a side effect (such as
@@ -592,67 +771,39 @@ fn choose_lookup<'a>(
     index: usize,
     columns: &[Range<usize>],
     links: &[Link],
-    filter: &Filter,
+    on_terms: &[Bound],
+    where_terms: &[Bound],
     text_encoding: TextEncoding,
 ) -> Option<Lookup<'a>> {
     let table = &tables[index];
-    let range = &columns[index];
-    let before = Some((range.start, index));
     let link = &links[index];
     let mut found_index = None;
-    let mut scan = |cond: &Bound| -> Option<Option<Lookup<'a>>> {
-        let mut terms = Vec::new();
-        bound_terms_of(cond, &mut terms);
+    let mut scan_terms = |terms: &[&Bound]| -> Option<Option<Lookup<'a>>> {
         for term in terms {
             let mut accepted = false;
-            if let Bound::Compare(CompareOp::Eq, conv, left, right) = term {
-                let candidate = match (left.as_ref(), right.as_ref()) {
-                    (Bound::Rowid(src), other) | (other, Bound::Rowid(src)) if *src == index => {
-                        Some((None, other))
+            if let Some((plan_hint, key)) = safe_key_candidate(term, tables, columns, index) {
+                accepted = true;
+                match plan_hint {
+                    None => {
+                        return Some(Some(Lookup {
+                            table,
+                            plan: LookupPlan::Rowid,
+                            key: key.clone(),
+                        }));
                     }
-                    (Bound::Column(col), other) | (other, Bound::Column(col))
-                        if range.contains(col) =>
+                    Some((root_page, affinity))
+                        if found_index.is_none() && text_encoding == TextEncoding::Utf8 =>
                     {
-                        Some((Some(*col - range.start), other))
+                        found_index = Some(Lookup {
+                            table,
+                            plan: LookupPlan::Index {
+                                root_page,
+                                affinity,
+                            },
+                            key: key.clone(),
+                        });
                     }
-                    _ => None,
-                };
-                if let Some((target_side, key)) = candidate {
-                    if is_safe_bound(key, tables, before) {
-                        accepted = true;
-                        match target_side.filter(|&pos| table.rowid_alias != Some(pos)) {
-                            None if *conv == Conversion::Numeric => {
-                                return Some(Some(Lookup {
-                                    table,
-                                    plan: LookupPlan::Rowid,
-                                    key: key.clone(),
-                                }));
-                            }
-                            Some(pos)
-                                if found_index.is_none() && text_encoding == TextEncoding::Utf8 =>
-                            {
-                                if let Some(idx) = table
-                                    .indexes
-                                    .iter()
-                                    .find(|idx| idx.columns.first() == Some(&pos))
-                                {
-                                    if let Some(affinity) =
-                                        probe_affinity(table.columns[pos].affinity, *conv)
-                                    {
-                                        found_index = Some(Lookup {
-                                            table,
-                                            plan: LookupPlan::Index {
-                                                root_page: idx.root_page,
-                                                affinity,
-                                            },
-                                            key: key.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    Some(_) => {}
                 }
             }
             // Do not skip an earlier term that can error or run RAISE before the
@@ -664,13 +815,21 @@ fn choose_lookup<'a>(
         None
     };
     if let Some(on) = &link.on {
-        if let Some(result) = scan(on) {
+        let mut terms = Vec::new();
+        bound_terms_of(on, &mut terms);
+        if let Some(result) = scan_terms(&terms) {
+            return result;
+        }
+    }
+    if !on_terms.is_empty() {
+        let refs: Vec<&Bound> = on_terms.iter().collect();
+        if let Some(result) = scan_terms(&refs) {
             return result;
         }
     }
     // A WHERE lookup runs before any later join's ON clause, so refuse it if
     // any later ON can error or run RAISE.
-    if !link.keep_left {
+    if !link.keep_left && !where_terms.is_empty() {
         let later_on_safe = links[index + 1..].iter().all(|later| {
             later
                 .on
@@ -678,10 +837,9 @@ fn choose_lookup<'a>(
                 .is_none_or(|on| is_safe_bound(on, tables, None))
         });
         if later_on_safe {
-            if let Some(each_row) = &filter.each_row {
-                if let Some(result) = scan(each_row) {
-                    return result;
-                }
+            let refs: Vec<&Bound> = where_terms.iter().collect();
+            if let Some(result) = scan_terms(&refs) {
+                return result;
             }
         }
     }
@@ -693,8 +851,11 @@ fn choose_lookup<'a>(
 /// NULL.
 struct Combined<'a> {
     sources: &'a [Source<'a>],
-    /// Rows loaded for the current outer row of each `Source::Lookup`.
+    /// Rows loaded for the current outer row of each `Source::Lookup`, or once
+    /// for each `Source::Lazy`.
     loaded: Vec<Rows>,
+    /// Whether each `Source::Lazy` has already been read.
+    lazy_done: Vec<bool>,
     links: &'a [Link],
     /// The columns of each source in the combined row.
     columns: Vec<Range<usize>>,
@@ -704,6 +865,7 @@ struct Combined<'a> {
     matched: Vec<Vec<bool>>,
     inner: Option<RunInner<'a>>,
     run_lookup: RunLookup<'a>,
+    run_read: RunRead<'a>,
 }
 
 impl Combined<'_> {
@@ -715,14 +877,23 @@ impl Combined<'_> {
         }
     }
 
-    /// Populate `self.loaded[index]` when source `index` is a lookup.
+    /// Populate `self.loaded[index]` for a `Lookup` or unread `Lazy` source.
     fn load_source(&mut self, index: usize) -> Result<()> {
-        let Source::Lookup(lookup) = &self.sources[index] else {
-            return Ok(());
-        };
-        let key = eval(&lookup.key, &self.row())?;
-        self.loaded[index] = (self.run_lookup)(lookup.table, lookup.plan, key)?;
-        Ok(())
+        match &self.sources[index] {
+            Source::Rows(_) => Ok(()),
+            Source::Lazy(table) => {
+                if !self.lazy_done[index] {
+                    self.loaded[index] = (self.run_read)(table)?;
+                    self.lazy_done[index] = true;
+                }
+                Ok(())
+            }
+            Source::Lookup(lookup) => {
+                let key = eval(&lookup.key, &self.row())?;
+                self.loaded[index] = (self.run_lookup)(lookup.table, lookup.plan, key)?;
+                Ok(())
+            }
+        }
     }
 
     /// Put the row of source `index` in the combined row, or NULLs for `None`.
@@ -749,7 +920,7 @@ impl Combined<'_> {
     ) -> Result<()> {
         let rows = match &self.sources[index] {
             Source::Rows(rows) => rows.as_slice(),
-            Source::Lookup(_) => self.loaded[index].as_slice(),
+            Source::Lazy(_) | Source::Lookup(_) => self.loaded[index].as_slice(),
         };
         let link = &self.links[index];
         let columns = self.columns[index].clone();
@@ -758,21 +929,39 @@ impl Combined<'_> {
             // The same as `put`, with what does not change kept outside.
             self.rowids[index] = Some(*rowid);
             self.values[columns.clone()].clone_from_slice(values);
+            let row = Row {
+                rowids: &self.rowids,
+                values: &self.values,
+                inner: self.inner,
+            };
             let keeps = match &link.on {
                 None => true,
-                Some(on) => holds(on, &self.row())?,
+                Some(on) => holds(on, &row)?,
             };
             if keeps {
                 matched = true;
                 if link.keep_right {
                     self.matched[index][position] = true;
                 }
-                keep(&self.row())?;
+                let pass = match &link.after {
+                    None => true,
+                    Some(after) => holds(after, &row)?,
+                };
+                if pass {
+                    keep(&row)?;
+                }
             }
         }
         if !matched && link.keep_left {
             self.put(index, None);
-            keep(&self.row())?;
+            let row = self.row();
+            let pass = match &link.after {
+                None => true,
+                Some(after) => holds(after, &row)?,
+            };
+            if pass {
+                keep(&row)?;
+            }
         }
         Ok(())
     }
@@ -807,7 +996,7 @@ impl Combined<'_> {
             let columns = self.columns[index].clone();
             let rows = match &sources[index] {
                 Source::Rows(rows) => rows.as_slice(),
-                Source::Lookup(_) => self.loaded[index].as_slice(),
+                Source::Lazy(_) | Source::Lookup(_) => self.loaded[index].as_slice(),
             };
             let link = &self.links[index];
             let mut found = false;
@@ -831,8 +1020,22 @@ impl Combined<'_> {
                     if link.keep_right {
                         self.matched[index][position] = true;
                     }
-                    found = true;
-                    break;
+                    let pass = match &link.after {
+                        None => true,
+                        Some(after) => {
+                            #[cfg(test)]
+                            COUNT_AFTER.with(|c| {
+                                if let Some(v) = c.borrow_mut().get_mut(index) {
+                                    *v += 1;
+                                }
+                            });
+                            holds(after, &row)?
+                        }
+                    };
+                    if pass {
+                        found = true;
+                        break;
+                    }
                 }
             }
             if !found && !matched[slot] && link.keep_left {
@@ -840,7 +1043,15 @@ impl Combined<'_> {
                 // as matched makes this happen one time.
                 matched[slot] = true;
                 self.put(index, None);
-                found = true;
+                let row = Row {
+                    rowids: &self.rowids,
+                    values: &self.values,
+                    inner: self.inner,
+                };
+                found = match &link.after {
+                    None => true,
+                    Some(after) => holds(after, &row)?,
+                };
             }
             if !found {
                 self.put(index, None);
@@ -872,6 +1083,7 @@ fn for_each_combination<'a>(
     links: &'a [Link],
     inner: Option<RunInner<'a>>,
     run_lookup: RunLookup<'a>,
+    run_read: RunRead<'a>,
     keep: &mut dyn FnMut(&Row) -> Result<()>,
 ) -> Result<()> {
     let end = columns.last().map_or(0, |range| range.end);
@@ -879,13 +1091,15 @@ fn for_each_combination<'a>(
         .iter()
         .map(|source| match source {
             Source::Rows(rows) => vec![false; rows.len()],
-            Source::Lookup(_) => Vec::new(),
+            Source::Lazy(_) | Source::Lookup(_) => Vec::new(),
         })
         .collect();
     let loaded = vec![Vec::new(); sources.len()];
+    let lazy_done = vec![false; sources.len()];
     let mut combined = Combined {
         sources,
         loaded,
+        lazy_done,
         links,
         columns,
         rowids: vec![None; sources.len()],
@@ -893,6 +1107,7 @@ fn for_each_combination<'a>(
         matched,
         inner,
         run_lookup,
+        run_read,
     };
     combined.combine(0, keep)?;
     for (index, link) in links.iter().enumerate() {
@@ -1165,18 +1380,18 @@ fn select_body(
 ) -> Result<(QueryResult, Vec<ColumnType>)> {
     // Only this select is a recursive select, not the queries in it.
     let recursive = std::mem::take(&mut cx.recursive_select);
-    let (tables, view_sources) = open_sources(pager, select, cx, outer)?;
+    let opened = open_sources(pager, select, cx, outer)?;
     // The subqueries run first, so the rest sees each one as its value.
-    let resolved = super::subquery::resolve_subqueries(pager, select, &tables, outer, cx)?;
-    run_resolved(
-        pager,
-        &resolved,
-        &tables,
-        view_sources,
-        recursive,
-        cx,
-        outer,
-    )
+    let resolved = super::subquery::resolve_subqueries(pager, select, &opened.tables, outer, cx)?;
+    run_resolved(pager, &resolved, opened, recursive, cx, outer)
+}
+
+/// The opened sources of a `SELECT`: its tables, any pre-read rows (for
+/// views, CTEs, or subqueries in `FROM`), and the schema read once.
+struct OpenedSources {
+    tables: Vec<Table>,
+    view_sources: Vec<Option<Rows>>,
+    schema: Vec<SchemaEntry>,
 }
 
 /// The tables of the `FROM` of `select`, and for each the rows of a view, a
@@ -1187,12 +1402,13 @@ fn open_sources(
     select: &Select,
     cx: &mut Context,
     outer: Option<&Outer>,
-) -> Result<(Vec<Table>, Vec<Option<Rows>>)> {
+) -> Result<OpenedSources> {
     let mut tables = Vec::new();
     // For each source: the rows of a view, which a table reads from its pages.
     let mut view_sources: Vec<Option<Rows>> = Vec::new();
+    let mut schema = Vec::new();
     if let Some(from) = &select.from {
-        let schema = read_schema(pager)?;
+        schema = read_schema(pager)?;
         let refs = std::iter::once(&from.first).chain(from.joins.iter().map(|join| &join.table));
         for table_ref in refs {
             let (mut table, rows) = open_source(pager, &schema, table_ref, cx, outer)?;
@@ -1204,7 +1420,11 @@ fn open_sources(
             view_sources.push(rows);
         }
     }
-    Ok((tables, view_sources))
+    Ok(OpenedSources {
+        tables,
+        view_sources,
+        schema,
+    })
 }
 
 /// The table of one source of a `FROM`, and the rows of it when it is a
@@ -1270,12 +1490,18 @@ fn view_source(
 fn run_resolved(
     pager: &mut Pager,
     select: &Select,
-    tables: &[Table],
-    mut view_sources: Vec<Option<Rows>>,
+    opened: OpenedSources,
     recursive: bool,
     cx: &mut Context,
     outer: Option<&Outer>,
 ) -> Result<(QueryResult, Vec<ColumnType>)> {
+    let OpenedSources {
+        tables,
+        mut view_sources,
+        schema,
+    } = opened;
+    let tables = tables.as_slice();
+    let schema = schema.as_slice();
     let mut aggregates = Some(Vec::new());
     let (columns, mut exprs) = result_columns(select, tables, &mut aggregates)?;
     let types = exprs
@@ -1303,6 +1529,7 @@ fn run_resolved(
             let Some(expr) = &join.on else {
                 links.push(Link {
                     on: None,
+                    after: None,
                     keep_left: matches!(join.kind, JoinKind::Left | JoinKind::Full),
                     keep_right: right(join.kind),
                 });
@@ -1313,12 +1540,12 @@ fn run_resolved(
             let left_of = bind_condition(&expanded, &tables[..index + 2], &mut None);
             let link = match left_of {
                 Ok(bound) if join.kind == JoinKind::Inner && !has_right => {
-                    let filter = Filter::new([bound]);
-                    on_terms.extend(filter.constant);
-                    Link::inner(filter.each_row)
+                    on_terms.push(bound);
+                    Link::inner(None)
                 }
                 Ok(bound) => Link {
                     on: Some(bound),
+                    after: None,
                     keep_left: matches!(join.kind, JoinKind::Left | JoinKind::Full),
                     keep_right: right(join.kind),
                 },
@@ -1334,8 +1561,8 @@ fn run_resolved(
             links.push(link);
         }
     }
-    // `WHERE` and the `ON` of an inner join that names a source to its
-    // right: all of them must hold.
+    // `WHERE` and the `ON` of an inner join (when there is no RIGHT or FULL
+    // join): all of them must hold.
     let where_clause = select
         .where_clause
         .as_ref()
@@ -1346,8 +1573,14 @@ fn run_resolved(
             .map(|expr| bind_condition(expr, tables, &mut None))
             .transpose()?,
     );
+    let mut raw_on_terms = Vec::new();
     for term in on_terms {
-        filter.add(term);
+        split_bound_terms(term, &mut raw_on_terms);
+    }
+    if has_right {
+        for term in raw_on_terms.drain(..) {
+            filter.add(term);
+        }
     }
     let mut keys = Vec::new();
     for (position, term) in select.order_by.iter().enumerate() {
@@ -1412,6 +1645,30 @@ fn run_resolved(
             range
         })
         .collect();
+    // Place WHERE and inner/cross ON terms at the earliest source whose columns
+    // are all known (when there is no RIGHT/FULL join). Constant terms stay in
+    // `filter.constant` and run once before the rows.
+    let place_terms = tables.len() >= 2 && !has_right;
+    let mut placed_where: Vec<Vec<Bound>> = vec![Vec::new(); tables.len()];
+    let mut placed_on: Vec<Vec<Bound>> = vec![Vec::new(); tables.len()];
+    if place_terms {
+        if let Some(each_row) = filter.each_row.take() {
+            let mut terms = Vec::new();
+            split_bound_terms(each_row, &mut terms);
+            for term in terms {
+                match bound_max_source(&term, schema, tables, &source_columns, cx) {
+                    None => filter.constant.push(term),
+                    Some(src) => placed_where[src].push(term),
+                }
+            }
+        }
+        for term in raw_on_terms {
+            match bound_max_source(&term, schema, tables, &source_columns, cx) {
+                None => filter.constant.push(term),
+                Some(src) => placed_on[src].push(term),
+            }
+        }
+    }
     // The terms that read nothing of the rows run once, before the rows.
     let passes = filter.constant_holds()?;
     let text_encoding = pager.header().text_encoding;
@@ -1425,28 +1682,52 @@ fn run_resolved(
                 None => vec![Source::Rows(read_rows(pager, table)?)],
             },
         },
-        _ => tables
-            .iter()
-            .enumerate()
-            .zip(view_sources.iter_mut())
-            .map(|((index, table), rows)| match rows.take() {
-                Some(rows) => Ok(Source::Rows(rows)),
-                None if index >= 1 && !has_right => {
-                    match choose_lookup(
+        _ => {
+            let mut built = Vec::with_capacity(tables.len());
+            for (index, (table, rows)) in tables.iter().zip(view_sources.iter_mut()).enumerate() {
+                let source = match rows.take() {
+                    Some(rows) => Source::Rows(rows),
+                    None if index >= 1 && !has_right => match choose_lookup(
                         tables,
                         index,
                         &source_columns,
                         &links,
-                        &filter,
+                        &placed_on[index],
+                        &placed_where[index],
                         text_encoding,
                     ) {
-                        Some(lookup) => Ok(Source::Lookup(lookup)),
-                        None => Ok(Source::Rows(read_rows(pager, table)?)),
+                        Some(lookup) => Source::Lookup(lookup),
+                        None => Source::Lazy(table),
+                    },
+                    None => Source::Rows(read_rows(pager, table)?),
+                };
+                if place_terms {
+                    let has_lookup = matches!(source, Source::Lookup(_));
+                    // Rule 2: if a LEFT JOIN has no lookup, promote safe key
+                    // equalities in its ON ahead of its other ON terms.
+                    if links[index].keep_left && !has_lookup {
+                        if let Some(on) = links[index].on.take() {
+                            let mut terms = Vec::new();
+                            split_bound_terms(on, &mut terms);
+                            let ordered = promote_key_terms(terms, tables, &source_columns, index);
+                            links[index].on = join_and(ordered);
+                        }
+                    }
+                    let mut after = std::mem::take(&mut placed_where[index]);
+                    after.extend(std::mem::take(&mut placed_on[index]));
+                    if !after.is_empty() {
+                        let ordered = if !has_lookup {
+                            promote_key_terms(after, tables, &source_columns, index)
+                        } else {
+                            after
+                        };
+                        links[index].after = join_and(ordered);
                     }
                 }
-                None => Ok(Source::Rows(read_rows(pager, table)?)),
-            })
-            .collect::<Result<_>>()?,
+                built.push(source);
+            }
+            built
+        }
     };
     // A correlated subquery runs for one row with the pager and the context.
     let width = tables.iter().map(|table| table.columns.len()).sum();
@@ -1454,6 +1735,10 @@ fn run_resolved(
     let run_lookup = |table: &Table, plan: LookupPlan, key: Value| {
         let (pager, _) = &mut *context.borrow_mut();
         lookup_rows(pager, table, plan, key)
+    };
+    let run_read = |table: &Table| {
+        let (pager, _) = &mut *context.borrow_mut();
+        read_rows(pager, table)
     };
     let run_inner = |inner: &Select, rowids: &[Option<i64>], values: &[Value]| {
         // A group with no row has no values: its columns read as NULL.
@@ -1471,6 +1756,8 @@ fn run_resolved(
             parent: outer,
         };
         let (pager, cx) = &mut *context.borrow_mut();
+        #[cfg(test)]
+        COUNT_INNER.with(|c| c.set(c.get() + 1));
         // The sum of the heights is not charged here: the probe of each
         // subquery ran it before, in the same state and with a larger or
         // equal height, and it passed (see `Resolver::probe`).
@@ -1521,6 +1808,7 @@ fn run_resolved(
             &links,
             inner,
             &run_lookup,
+            &run_read,
             &mut keep,
         )?;
     }
@@ -2669,5 +2957,140 @@ mod tests {
                 select: Box::default(),
             }
         );
+    }
+
+    #[test]
+    fn outer_term_and_correlated_subquery_run_once_per_outer_row() {
+        let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+        db.query(
+            "CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER);
+             CREATE TABLE b(id INTEGER PRIMARY KEY, y INTEGER);
+             CREATE TABLE c(k INTEGER);
+             INSERT INTO a VALUES (1, 1), (2, 0), (3, 2);
+             INSERT INTO b VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);
+             INSERT INTO c VALUES (1), (2);",
+        )
+        .unwrap();
+
+        // Plain term on outer table `a`: runs 3 times (once per row of `a`), not 15.
+        COUNT_AFTER.with(|c| *c.borrow_mut() = vec![0, 0]);
+        let res = db
+            .query("SELECT count(*) FROM a CROSS JOIN b WHERE a.v > 0")
+            .unwrap();
+        assert_eq!(res.rows, vec![vec![Value::Integer(10)]]);
+        COUNT_AFTER.with(|c| assert_eq!(*c.borrow(), vec![3, 0]));
+
+        // Correlated subquery on outer table `a`: runs 3 times (once per row of `a`), not 15.
+        COUNT_AFTER.with(|c| *c.borrow_mut() = vec![0, 0]);
+        COUNT_INNER.with(|c| c.set(0));
+        let res = db
+            .query("SELECT count(*) FROM a CROSS JOIN b WHERE EXISTS (SELECT 1 FROM c WHERE c.k = a.v)")
+            .unwrap();
+        assert_eq!(res.rows, vec![vec![Value::Integer(10)]]);
+        COUNT_AFTER.with(|c| assert_eq!(*c.borrow(), vec![3, 0]));
+        COUNT_INNER.with(|c| assert_eq!(c.get(), 3));
+    }
+
+    #[test]
+    fn bound_max_source_covers_every_bound_kind() {
+        let tables = [
+            Table::view("a", &["x".into()], &[Some(Affinity::Integer)]),
+            Table::view("b", &["y".into()], &[Some(Affinity::Integer)]),
+        ];
+        let cols = [0..1, 1..2];
+        let cx = Context::default();
+        let max_of = |b: &Bound| bound_max_source(b, &[], &tables, &cols, &cx);
+        let lit = || Box::new(Bound::Literal(Value::Integer(1)));
+        let col0 = || Box::new(Bound::Column(0));
+        let col1 = || Box::new(Bound::Column(1));
+
+        assert_eq!(max_of(&Bound::Literal(Value::Integer(1))), None);
+        assert_eq!(max_of(&Bound::Outer(Value::Null, None, None)), None);
+        assert_eq!(max_of(&Bound::Folded(Value::Integer(0), col1())), None);
+        assert_eq!(max_of(&Bound::Aggregate(0)), None);
+        assert_eq!(max_of(&Bound::Column(0)), Some(0));
+        assert_eq!(max_of(&Bound::Column(1)), Some(1));
+        assert_eq!(max_of(&Bound::Rowid(1)), Some(1));
+        assert_eq!(max_of(&Bound::Not(col1())), Some(1));
+        assert_eq!(max_of(&Bound::Negate(col0())), Some(0));
+        assert_eq!(max_of(&Bound::BitNot(col0())), Some(0));
+        assert_eq!(max_of(&Bound::Plus(col1())), Some(1));
+        assert_eq!(max_of(&Bound::Cast(Affinity::Integer, col0())), Some(0));
+        assert_eq!(
+            max_of(&Bound::IsTruth {
+                negated: false,
+                value: col1(),
+                truth: true,
+            }),
+            Some(1)
+        );
+        assert_eq!(
+            max_of(&Bound::Compare(
+                CompareOp::Eq,
+                Conversion::None,
+                col0(),
+                col1()
+            )),
+            Some(1)
+        );
+        assert_eq!(
+            max_of(&Bound::Pattern {
+                op: PatternOp::Like,
+                negated: false,
+                escape: Escape::None,
+                value: col0(),
+                pattern: col1(),
+            }),
+            Some(1)
+        );
+        assert_eq!(
+            max_of(&Bound::Between {
+                negated: false,
+                value: col0(),
+                low: (Conversion::None, lit()),
+                high: (Conversion::None, col1()),
+            }),
+            Some(1)
+        );
+        assert_eq!(
+            max_of(&Bound::InList(
+                Conversion::None,
+                false,
+                col0(),
+                vec![*col1()]
+            )),
+            Some(1)
+        );
+        assert_eq!(
+            max_of(&Bound::Case {
+                base: Some(col0()),
+                branches: vec![(Conversion::None, *lit(), *col1())],
+                otherwise: Some(lit()),
+            }),
+            Some(1)
+        );
+        assert_eq!(
+            max_of(&Bound::Function("coalesce".into(), vec![*col0(), *col1()])),
+            Some(1)
+        );
+        assert_eq!(
+            max_of(&Bound::Raise(crate::sql::ConflictAction::Ignore, None)),
+            None
+        );
+        assert_eq!(
+            max_of(&Bound::Raise(
+                crate::sql::ConflictAction::Abort,
+                Some(col1())
+            )),
+            Some(1)
+        );
+        assert_eq!(
+            max_of(&Bound::Subquery(
+                Test::In(Conversion::None, false, col1(), None),
+                Box::default(),
+            )),
+            Some(1)
+        );
+        assert_eq!(max_of(&Bound::Subquery(Test::Exists, Box::default())), None);
     }
 }

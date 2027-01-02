@@ -246,14 +246,15 @@ fn known_differences_documented_in_readme_stay_as_described() {
     let mut trunc = Database::open(&trunc_db).unwrap();
     assert!(trunc.query("SELECT * FROM b").is_err());
 
-    // 7. Later LEFT JOIN ON error with WHERE lookup on an intermediate table.
-    let err = db
+    // 7. Later LEFT JOIN ON error with WHERE lookup on an intermediate table
+    // now matches SQLite 3.54.1 (returns 0 instead of integer overflow).
+    let out = db
         .query(
             "SELECT count(*) FROM z CROSS JOIN p LEFT JOIN p AS q ON abs(z.x) > 0 WHERE p.id = z.x",
         )
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("integer overflow"), "unexpected: {err}");
+        .unwrap()
+        .rows;
+    assert_eq!(out, vec![vec![Value::Integer(0)]]);
     let ref_out = reference::query(
         &db_path,
         "SELECT count(*) FROM z CROSS JOIN p LEFT JOIN p AS q ON abs(z.x) > 0 WHERE p.id = z.x",

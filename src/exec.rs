@@ -18,6 +18,7 @@ mod insert;
 mod instead;
 mod keys;
 mod lookup;
+mod outer;
 mod pattern;
 mod pragma;
 mod pseudo;

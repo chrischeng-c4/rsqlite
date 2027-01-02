@@ -84,6 +84,11 @@ impl Context {
         outcome
     }
 
+    /// The `WITH` clauses currently in scope, outside in.
+    pub(super) fn withs(&self) -> &[Rc<With>] {
+        &self.withs
+    }
+
     /// Run `body` with the tables of `with` in scope.
     pub(super) fn scoped<T>(
         &mut self,
