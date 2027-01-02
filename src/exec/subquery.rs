@@ -50,6 +50,9 @@ pub(super) fn resolve_subqueries(
             resolver.in_place(expr)?;
         }
     }
+    // A name in these clauses can be the alias of a result column (after own
+    // table columns and rowid names, before columns of an outer query).
+    resolver.aliases = true;
     if let Some(from) = &mut resolved.from {
         for join in &mut from.joins {
             if let Some(on) = &mut join.on {
@@ -60,8 +63,6 @@ pub(super) fn resolve_subqueries(
     if let Some(where_clause) = &mut resolved.where_clause {
         resolver.in_place(where_clause)?;
     }
-    // A name in these clauses can be the alias of a result column.
-    resolver.aliases = true;
     for term in &mut resolved.group_by {
         resolver.in_place(term)?;
     }

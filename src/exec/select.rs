@@ -6,8 +6,8 @@ use super::aggregate::Accumulator;
 use super::compare::{compare_values, Conversion};
 use super::condition::{holds, Filter};
 use super::expr::{
-    bind_condition, bind_with, column_name, eval, resolve, AggregateSpec, Bound, Outer, Row,
-    RunInner, Test,
+    bind_condition, bind_with, column_name, eval, has_column, resolve, AggregateSpec, Bound, Outer,
+    Row, RunInner, Test,
 };
 use super::function;
 use super::lookup::{index_rows, lookup_rows, LookupPlan};
@@ -19,7 +19,8 @@ use crate::error::{Error, Result};
 use crate::format::{decode_record, TextEncoding};
 use crate::schema::{read_schema, ObjectKind, SchemaEntry};
 use crate::sql::{
-    Affinity, AggregateFunc, CompareOp, Expr, JoinKind, OrderTerm, ResultColumn, Select, TableRef,
+    Affinity, AggregateFunc, CompareOp, Expr, JoinKind, OrderTerm, ResultColumn, Select,
+    SubqueryTest, TableRef,
 };
 use crate::storage::Pager;
 use crate::value::Value;
@@ -99,13 +100,7 @@ fn sort_key(
     // when no column of the tables has it: a column wins over an alias here.
     let expr = match &term.expr {
         Expr::Plus(inner) => match &**inner {
-            Expr::Column { table: None, name }
-                if !tables
-                    .iter()
-                    .any(|table| table.column_index(name).is_some()) =>
-            {
-                &**inner
-            }
+            Expr::Column { table: None, name } if is_alias_only(name, tables) => &**inner,
             _ => &term.expr,
         },
         other => other,
@@ -145,8 +140,9 @@ fn sort_key(
             Ok(SortKey::Expr(bind_with(expr, tables, aggregates)?))
         }
         expr => {
+            let expanded = expand_aliases(expr, select, tables);
             let before = aggregates.as_ref().map_or(0, Vec::len);
-            let bound = bind_with(expr, tables, aggregates)?;
+            let bound = bind_with(&expanded, tables, aggregates)?;
             // A term that `AND` or `OR` folded is a constant: its aggregates
             // do not make the query an aggregate query.
             if let (Bound::Folded(..), Some(specs)) = (&bound, aggregates) {
@@ -169,17 +165,19 @@ pub(super) fn alias_expr<'a>(name: &str, select: &'a Select) -> Option<&'a Expr>
     })
 }
 
+/// True when `name` matches no column or rowid name of `tables` (and is not
+/// ambiguous across them), so it may resolve to a result column alias.
+fn is_alias_only(name: &str, tables: &[Table]) -> bool {
+    matches!(has_column(&None, name, tables), Ok(false))
+}
+
 /// The expression with each name that is an alias of a result column
-/// replaced by that column's expression. A name of a column of `tables` is
-/// a column, and it stays.
+/// replaced by that column's expression. A name of a column (or rowid) of
+/// `tables` stays, and an ambiguous name stays so binding reports its error.
 fn expand_aliases(expr: &Expr, select: &Select, tables: &[Table]) -> Expr {
     let expand = |inner: &Expr| Box::new(expand_aliases(inner, select, tables));
     match expr {
-        Expr::Column { table: None, name }
-            if !tables
-                .iter()
-                .any(|table| table.column_index(name).is_some()) =>
-        {
+        Expr::Column { table: None, name } if is_alias_only(name, tables) => {
             alias_expr(name, select)
                 .cloned()
                 .unwrap_or_else(|| expr.clone())
@@ -265,14 +263,50 @@ fn expand_aliases(expr: &Expr, select: &Select, tables: &[Table]) -> Expr {
                 .map(|arg| expand_aliases(arg, select, tables))
                 .collect(),
         },
+        Expr::Aggregate {
+            func,
+            arg,
+            distinct,
+            separator,
+        } => Expr::Aggregate {
+            func: *func,
+            arg: arg.as_deref().map(expand),
+            distinct: *distinct,
+            separator: separator.as_deref().map(expand),
+        },
+        Expr::InSelect {
+            negated,
+            value,
+            select,
+        } => Expr::InSelect {
+            negated: *negated,
+            value: expand(value),
+            select: select.clone(),
+        },
+        Expr::Inner {
+            test:
+                SubqueryTest::In {
+                    negated,
+                    value,
+                    list,
+                },
+            affinity,
+            select,
+        } => Expr::Inner {
+            test: SubqueryTest::In {
+                negated: *negated,
+                value: expand(value),
+                list: list.clone(),
+            },
+            affinity: *affinity,
+            select: select.clone(),
+        },
         Expr::Literal(_)
         | Expr::Column { .. }
-        | Expr::Aggregate { .. }
         | Expr::Subquery(_)
         | Expr::Exists(_)
-        | Expr::InSelect { .. }
-        | Expr::Outer { .. }
         | Expr::Inner { .. }
+        | Expr::Outer { .. }
         | Expr::Raise { .. } => expr.clone(),
     }
 }
@@ -1257,8 +1291,9 @@ fn run_resolved(
                 });
                 continue;
             };
-            let on = bind_condition(expr, tables, &mut None)?;
-            let left_of = bind_condition(expr, &tables[..index + 2], &mut None);
+            let expanded = expand_aliases(expr, select, tables);
+            let on = bind_condition(&expanded, tables, &mut None)?;
+            let left_of = bind_condition(&expanded, &tables[..index + 2], &mut None);
             let link = match left_of {
                 Ok(bound) if join.kind == JoinKind::Inner && !has_right => {
                     let filter = Filter::new([bound]);
@@ -1284,9 +1319,12 @@ fn run_resolved(
     }
     // `WHERE` and the `ON` of an inner join that names a source to its
     // right: all of them must hold.
+    let where_clause = select
+        .where_clause
+        .as_ref()
+        .map(|expr| expand_aliases(expr, select, tables));
     let mut filter = Filter::new(
-        select
-            .where_clause
+        where_clause
             .as_ref()
             .map(|expr| bind_condition(expr, tables, &mut None))
             .transpose()?,
@@ -1354,7 +1392,7 @@ fn run_resolved(
     let sources: Vec<Source<'_>> = match tables {
         [table] => match view_sources[0].take() {
             Some(rows) => vec![Source::Rows(rows)],
-            None => match index_rows(pager, table, select.where_clause.as_ref())? {
+            None => match index_rows(pager, table, where_clause.as_ref())? {
                 Some(rows) => vec![Source::Rows(rows)],
                 None => vec![Source::Rows(read_rows(pager, table)?)],
             },
@@ -2539,5 +2577,39 @@ mod tests {
             assert!(!is_safe_bound(&bound, &tables, before), "{bound:?}");
             assert!(!is_safe_bound(&bound, &tables, None), "{bound:?}");
         }
+    }
+
+    #[test]
+    fn expand_aliases_rewrites_in_select_value() {
+        let tables = [Table::view("t", &["a".into()], &[Some(Affinity::Integer)])];
+        let a_col = Expr::Column {
+            table: None,
+            name: "a".into(),
+        };
+        let n_col = Expr::Column {
+            table: None,
+            name: "n".into(),
+        };
+        let select = Select {
+            columns: vec![ResultColumn::Expr {
+                expr: a_col.clone(),
+                alias: Some("n".into()),
+                text: String::new(),
+            }],
+            ..Select::default()
+        };
+        let expr = Expr::InSelect {
+            negated: false,
+            value: Box::new(n_col),
+            select: Box::default(),
+        };
+        assert_eq!(
+            expand_aliases(&expr, &select, &tables),
+            Expr::InSelect {
+                negated: false,
+                value: Box::new(a_col),
+                select: Box::default(),
+            }
+        );
     }
 }

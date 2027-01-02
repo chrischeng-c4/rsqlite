@@ -122,6 +122,8 @@ pub(super) struct Parser<'a> {
     pub(super) in_trigger: bool,
     /// The token after the last integer that a sign or a parameter made.
     pub(super) not_folded_end: usize,
+    /// The parser is directly inside the low bound of a `BETWEEN` expression.
+    pub(super) in_between_low: bool,
 }
 
 impl Parser<'_> {
@@ -178,9 +180,11 @@ impl Parser<'_> {
         if self.nesting == MAX_NESTING {
             return Err(Error::Syntax("Recursion limit".to_string()));
         }
+        let was_low = std::mem::replace(&mut self.in_between_low, false);
         self.nesting += 1;
         let parsed = parse(self);
         self.nesting -= 1;
+        self.in_between_low = was_low;
         parsed
     }
 
@@ -422,6 +426,7 @@ pub fn parse_statement_temp(
             tallest: 0,
             in_trigger: false,
             not_folded_end: usize::MAX,
+            in_between_low: false,
         };
         let statement = parser.statement()?;
         if parser.peek().is_some() {

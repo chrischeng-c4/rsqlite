@@ -155,11 +155,14 @@ impl Parser<'_> {
                     escape,
                 };
             } else if let Some((between, negated)) = self.range_operator() {
-                left = if between {
-                    self.between(left, negated)?
+                if between {
+                    left = self.between(left, negated)?;
                 } else {
-                    self.in_list(left, negated)?
-                };
+                    left = self.in_list(left, negated)?;
+                    self.close(outer)?;
+                    left = self.relational_tail(left)?;
+                    continue;
+                }
             } else {
                 self.height = below;
                 self.tallest = outer;
@@ -219,10 +222,25 @@ impl Parser<'_> {
         Some((between, not == 1))
     }
 
-    /// The bounds of `value [NOT] BETWEEN low AND high`. Each bound is a
-    /// relational expression, so the `AND` is not the `AND` operator.
+    /// The bounds of `value [NOT] BETWEEN low AND high`. The low bound allows
+    /// equality-level operators (`=`, `IN`, `IS`, `LIKE`, `BETWEEN`, ...) as in
+    /// SQLite; the high bound stays at the relational level. Nesting is charged
+    /// only when another `BETWEEN` appears directly inside `low`.
     fn between(&mut self, value: Expr, negated: bool) -> Result<Expr> {
-        let low = self.relational()?;
+        let was_low = std::mem::replace(&mut self.in_between_low, true);
+        if was_low {
+            if self.nesting == super::parser::MAX_NESTING {
+                self.in_between_low = was_low;
+                return Err(Error::Syntax("Recursion limit".to_string()));
+            }
+            self.nesting += 1;
+        }
+        let low = self.equality();
+        if was_low {
+            self.nesting -= 1;
+        }
+        self.in_between_low = was_low;
+        let low = low?;
         self.expect_keyword("AND")?;
         let high = self.relational()?;
         Ok(Expr::Between {
@@ -297,7 +315,21 @@ impl Parser<'_> {
     }
 
     fn relational(&mut self) -> Result<Expr> {
-        let mut left = self.bits()?;
+        let left = self.bits()?;
+        self.relational_ops(left)
+    }
+
+    /// Continue parsing tighter binary operators after a closed `IN (...)`
+    /// expression, preserving precedence from `||` up to relational ops.
+    fn relational_tail(&mut self, left: Expr) -> Result<Expr> {
+        let left = self.concat_ops(left)?;
+        let left = self.multiplicative_ops(left)?;
+        let left = self.additive_ops(left)?;
+        let left = self.bits_ops(left)?;
+        self.relational_ops(left)
+    }
+
+    fn relational_ops(&mut self, mut left: Expr) -> Result<Expr> {
         loop {
             let op = if self.symbol("<") {
                 CompareOp::Lt
@@ -316,7 +348,11 @@ impl Parser<'_> {
 
     /// `&`, `|`, `<<` and `>>` at one level, from left to right.
     fn bits(&mut self) -> Result<Expr> {
-        let mut left = self.additive()?;
+        let left = self.additive()?;
+        self.bits_ops(left)
+    }
+
+    fn bits_ops(&mut self, mut left: Expr) -> Result<Expr> {
         loop {
             let op = if self.symbol("&") {
                 BinaryOp::BitAnd
@@ -335,7 +371,11 @@ impl Parser<'_> {
 
     /// `+` and `-`, from left to right.
     fn additive(&mut self) -> Result<Expr> {
-        let mut left = self.multiplicative()?;
+        let left = self.multiplicative()?;
+        self.additive_ops(left)
+    }
+
+    fn additive_ops(&mut self, mut left: Expr) -> Result<Expr> {
         loop {
             let op = if self.symbol("+") {
                 BinaryOp::Add
@@ -350,7 +390,11 @@ impl Parser<'_> {
 
     /// `*`, `/` and `%`, from left to right.
     fn multiplicative(&mut self) -> Result<Expr> {
-        let mut left = self.concat()?;
+        let left = self.concat()?;
+        self.multiplicative_ops(left)
+    }
+
+    fn multiplicative_ops(&mut self, mut left: Expr) -> Result<Expr> {
         loop {
             let op = if self.symbol("*") {
                 BinaryOp::Mul
@@ -367,7 +411,11 @@ impl Parser<'_> {
 
     /// `||`, from left to right.
     fn concat(&mut self) -> Result<Expr> {
-        let mut left = self.operand()?;
+        let left = self.operand()?;
+        self.concat_ops(left)
+    }
+
+    fn concat_ops(&mut self, mut left: Expr) -> Result<Expr> {
         while self.symbol("||") {
             left = Expr::Binary(BinaryOp::Concat, Box::new(left), self.right(Self::operand)?);
         }

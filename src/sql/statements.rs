@@ -253,9 +253,20 @@ impl Parser<'_> {
         let start = self.at;
         let expr = self.expr()?;
         let text = self.sql[self.tokens[start].start..self.tokens[self.at - 1].end].to_string();
-        let alias = match self.keyword("AS") || self.at_name() {
-            true => Some(self.name()?),
-            false => None,
+        let alias = if self.keyword("AS") {
+            if let Some(Token::Text(text)) = self.peek().cloned() {
+                self.advance(1);
+                Some(text)
+            } else {
+                Some(self.name()?)
+            }
+        } else if let Some(Token::Text(text)) = self.peek().cloned() {
+            self.advance(1);
+            Some(text)
+        } else if self.at_name() {
+            Some(self.name()?)
+        } else {
+            None
         };
         Ok(ResultColumn::Expr { expr, alias, text })
     }

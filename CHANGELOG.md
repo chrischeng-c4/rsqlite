@@ -7,6 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Result column aliases now work in `WHERE`, `ON` and `ORDER BY` expressions
+  when no column of the tables has the same name (expanded before rowid and
+  index lookup planning).
+- Tighter binary operators right after `IN (...)`, equality-level operators in
+  the low bound of `BETWEEN`, and text literal aliases on result columns (with
+  or without `AS`) now parse and run as in SQLite 3.54.1.
 - On unix, `rsqlite` and other SQLite programs can read, commit and run
   checkpoints in one database in WAL mode at the same time. The index of the
   WAL is in the `-shm` file, with the locks of the reference version. A reader
