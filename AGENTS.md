@@ -22,9 +22,9 @@ rsqlite is one pure Rust library crate: SQLite made again in Rust.
 
 ## Issue work
 
-- Work on a claimed issue only through the [`aw` CLI](https://github.com/faberline/aw): `aw claim`, the work, `aw report`.
-  `aw` does the branch, push, pull request, merge and signal comment.
-- Edit labels only in the plan step of the `aw-worker` skill.
+- Work on each issue in a git worktree on its own branch.
+- Push the branch and open a draft pull request with `gh`. Do not use the retired `aw` CLI or `aw-worker` skill.
+- Keep the pull request as a draft until review and CI pass. Do not merge or close an issue without the owner's direction.
 
 ## Rust
 
