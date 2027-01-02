@@ -905,3 +905,41 @@ fn a_busy_exclusive_from_none_or_shared_releases_pending() {
     drop((reader, newcomer, writer));
     assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
 }
+
+#[test]
+fn a_competing_exclusive_lock_keeps_the_other_handles_write_lock() {
+    let dir = TempDir::new("lock-competing-exclusive");
+    let path = dir.file("a.db");
+    let mut writer = Locked::join(open(&path)).unwrap();
+    let mut other = Locked::join(open(&path)).unwrap();
+    let mut newcomer = Locked::join(open(&path)).unwrap();
+
+    // While writer holds RESERVED, other calling EXCLUSIVE from NONE fails
+    // and does not keep a lock or release RESERVED.
+    writer.lock(Level::Reserved).unwrap();
+    assert!(is_busy(other.lock(Level::Exclusive)));
+    assert!(other.reserved_by_other().unwrap());
+    writer.lock(Level::Exclusive).unwrap();
+    writer.unlock(Level::Shared);
+
+    // While writer holds RESERVED, other calling EXCLUSIVE from SHARED fails
+    // and keeps only its SHARED lock.
+    other.lock(Level::Shared).unwrap();
+    writer.lock(Level::Reserved).unwrap();
+    assert!(is_busy(other.lock(Level::Exclusive)));
+    assert!(other.reserved_by_other().unwrap());
+
+    // After writer enters PENDING, other calling EXCLUSIVE from SHARED still
+    // fails and keeps PENDING held.
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(!other_can_range(&path, 'r', PENDING_BYTE, 1));
+    assert!(is_busy(other.lock(Level::Exclusive)));
+    assert!(!other_can_range(&path, 'r', PENDING_BYTE, 1));
+    assert!(is_busy(newcomer.lock(Level::Shared)));
+
+    // Once other drops SHARED, writer finishes taking EXCLUSIVE.
+    other.unlock(Level::None);
+    writer.lock(Level::Exclusive).unwrap();
+    drop((writer, other, newcomer));
+    assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+}
