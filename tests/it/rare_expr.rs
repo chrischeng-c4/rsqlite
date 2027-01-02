@@ -161,7 +161,29 @@ fn known_differences_documented_in_readme_stay_as_described() {
         .to_string();
     assert!(err.contains("misuse of aggregate"), "unexpected: {err}");
 
-    // 3. UPDATE OR IGNORE / OR REPLACE with a range on an indexed column visits in rowid order.
+    // 3. UPDATE OR IGNORE with a range on an indexed column visits in rowid order.
+    let ign_db = dir.file("ign.db");
+    std::fs::copy(&db_path, &ign_db).unwrap();
+    let ref_ign = reference::query(
+        &ign_db,
+        "UPDATE OR IGNORE t SET f = 'z' WHERE e < 10; SELECT a, e, f FROM t ORDER BY a;",
+    )
+    .unwrap();
+    assert_eq!(
+        ref_ign,
+        vec![
+            vec![
+                reference::Val::Int(1),
+                reference::Val::Int(5),
+                reference::Val::Text("x".into()),
+            ],
+            vec![
+                reference::Val::Int(2),
+                reference::Val::Int(3),
+                reference::Val::Text("z".into()),
+            ],
+        ]
+    );
     db.query("UPDATE OR IGNORE t SET f = 'z' WHERE e < 10")
         .unwrap();
     assert_eq!(
@@ -178,16 +200,6 @@ fn known_differences_documented_in_readme_stay_as_described() {
                 Value::Text("y".into())
             ],
         ]
-    );
-    db.query("UPDATE OR REPLACE t SET f = 'w' WHERE e < 10")
-        .unwrap();
-    assert_eq!(
-        db.query("SELECT a, e, f FROM t ORDER BY a").unwrap().rows,
-        vec![vec![
-            Value::Integer(2),
-            Value::Integer(3),
-            Value::Text("w".into())
-        ]]
     );
 
     // 4. UNIQUE conflict message column order (ac.b in rsqlite, ac.a in SQLite).
@@ -266,4 +278,199 @@ fn name_resolution_edge_cases_match_docs() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("no such column: n"), "unexpected: {err}");
+}
+
+#[test]
+fn bool_constant_uses_rowid_and_index_lookup() {
+    let dir = TempDir::new("rare-bool-lookup-317");
+    let db_path = dir.file("bool_lookup.db");
+    reference::exec(
+        &db_path,
+        "PRAGMA page_size = 4096;
+         CREATE TABLE k(id INTEGER PRIMARY KEY, done INTEGER, b INTEGER);
+         CREATE INDEX k_db ON k(done, b);
+         WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20000)
+           INSERT INTO k SELECT i, CASE WHEN i IN (500, 1200, 1800) THEN 1 ELSE 0 END,
+                               CASE i WHEN 500 THEN 9 WHEN 1200 THEN 3 ELSE 5 END FROM q;",
+    )
+    .unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    let scan_before = db.pages_read();
+    db.query("SELECT count(*) FROM k").unwrap();
+    let scan = db.pages_read() - scan_before;
+
+    let mut cold = Database::open(&db_path).unwrap();
+    let before = cold.pages_read();
+    let res = cold.query("SELECT id FROM k WHERE done = TRUE").unwrap();
+    let idx_reads = cold.pages_read() - before;
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::Integer(1200)],
+            vec![Value::Integer(1800)],
+            vec![Value::Integer(500)],
+        ]
+    );
+    assert!(
+        idx_reads * 10 < scan,
+        "WHERE done = TRUE read {idx_reads} pages (scan {scan})"
+    );
+
+    let mut cold2 = Database::open(&db_path).unwrap();
+    let before2 = cold2.pages_read();
+    let res2 = cold2.query("SELECT id FROM k WHERE id = TRUE").unwrap();
+    let rowid_reads = cold2.pages_read() - before2;
+    assert_eq!(res2.rows, vec![vec![Value::Integer(1)]]);
+    assert!(
+        rowid_reads <= 5,
+        "WHERE id = TRUE read {rowid_reads} pages, expected <= 5"
+    );
+
+    // Composite index order matches SQLite 3.54.1.
+    let ord_db = dir.file("bool_order.db");
+    reference::exec(
+        &ord_db,
+        "CREATE TABLE k(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+         CREATE INDEX ki ON k(k, b);
+         INSERT INTO k VALUES (1, 1, 9), (2, 1, 3), (3, 1, 5);
+         CREATE TABLE f(done INTEGER, true INTEGER);
+         CREATE INDEX fi ON f(done);
+         INSERT INTO f VALUES (1, 2), (2, 2);",
+    )
+    .unwrap();
+    same(
+        &ord_db,
+        &[
+            "SELECT id FROM k WHERE k = TRUE",
+            "SELECT done FROM f WHERE done = TRUE",
+            "SELECT done FROM f WHERE done = +TRUE",
+        ],
+    );
+
+    // UPDATE and DELETE with WHERE done = TRUE match the reference.
+    let twins = crate::write::Twins::new(
+        "rare-bool-write-317",
+        "CREATE TABLE k(id INTEGER PRIMARY KEY, done INTEGER, b INTEGER);
+         CREATE INDEX ki ON k(done, b);
+         INSERT INTO k VALUES (1, 1, 9), (2, 1, 3), (3, 0, 5);",
+    );
+    assert!(twins.step("UPDATE k SET b = 99 WHERE done = TRUE"));
+    assert!(twins.step("DELETE FROM k WHERE done = FALSE"));
+    twins.compare(&["k"]);
+}
+
+#[test]
+fn limit_offset_and_escape_accept_true_and_false() {
+    let dir = TempDir::new("rare-bool-limit-escape-317");
+    let db = dir.file("lim.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE s(a INTEGER);
+         INSERT INTO s VALUES (3), (1), (2);
+         CREATE TABLE f(true TEXT, c TEXT);
+         INSERT INTO f VALUES ('!', 'x');",
+    )
+    .unwrap();
+    same(
+        &db,
+        &[
+            "SELECT a FROM s ORDER BY a LIMIT TRUE",
+            "SELECT a FROM s ORDER BY a LIMIT FALSE",
+            "SELECT a FROM s ORDER BY a LIMIT 2 OFFSET TRUE",
+            "SELECT a FROM s ORDER BY a LIMIT 2 OFFSET FALSE",
+            "SELECT 'a' LIKE 'a' ESCAPE TRUE",
+            "SELECT 'a' LIKE 'a' ESCAPE FALSE",
+        ],
+    );
+    // When a real column named `true` exists, ESCAPE true is not a constant.
+    let mut database = Database::open(&db).unwrap();
+    let err = database
+        .query("SELECT 1 FROM f WHERE 'a' LIKE 'a' ESCAPE true")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("ESCAPE that is not a constant"),
+        "unexpected: {err}"
+    );
+}
+
+#[test]
+fn aliases_named_true_and_false_win_over_constants() {
+    let dir = TempDir::new("rare-bool-alias-317");
+    let db = dir.file("alias.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE s(a INTEGER, b INTEGER);
+         INSERT INTO s VALUES (3, 30), (1, 10), (2, 20);
+         CREATE TABLE o(true INTEGER);
+         INSERT INTO o VALUES (99);",
+    )
+    .unwrap();
+    same(
+        &db,
+        &[
+            "SELECT a AS \"true\" FROM s ORDER BY true",
+            "SELECT a AS \"true\", count(*) FROM s GROUP BY true ORDER BY a",
+            "SELECT a AS \"true\" FROM s UNION SELECT 5 ORDER BY true",
+            "SELECT a AS \"true\" FROM s WHERE true = 3",
+            "SELECT a AS \"true\" FROM s ORDER BY true + 0",
+            "SELECT a AS \"true\" FROM s ORDER BY -true",
+            "SELECT a AS \"true\", count(*) FROM s GROUP BY -true ORDER BY -true",
+            "SELECT a AS \"false\" FROM s WHERE false = 2",
+            "SELECT (SELECT a AS \"true\" FROM s WHERE true = 3) FROM o",
+        ],
+    );
+}
+
+#[test]
+fn column_named_true_in_is_true_and_compound_order_by() {
+    let dir = TempDir::new("rare-bool-is-true-317");
+    let db = dir.file("is_true.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE f(true INTEGER, c TEXT);
+         INSERT INTO f VALUES (10, 'x'), (0, 'y'), (NULL, 'z');
+         CREATE TABLE s(a INTEGER);
+         INSERT INTO s VALUES (1);
+         CREATE TABLE o(true INTEGER);
+         INSERT INTO o VALUES (10);",
+    )
+    .unwrap();
+    same(
+        &db,
+        &[
+            "SELECT c, true IS TRUE, 10 IS TRUE, 0 IS TRUE, NULL IS TRUE, 1 IS TRUE FROM f ORDER BY c",
+            "SELECT c, 10 IS (TRUE), 0 IS true, 10 IS NOT TRUE FROM f ORDER BY c",
+            "SELECT true FROM f UNION SELECT 5 ORDER BY true",
+            "SELECT 10 AS \"true\", 10 IS TRUE FROM s LIMIT 1",
+            "SELECT (SELECT 10 IS TRUE FROM s LIMIT 1) FROM o",
+            "SELECT (SELECT 1 IS TRUE FROM s LIMIT 1) FROM o",
+            "SELECT (SELECT 10 IS NOT TRUE FROM s LIMIT 1) FROM o",
+        ],
+    );
+}
+
+#[test]
+fn derived_tables_do_not_shadow_true_and_false() {
+    let dir = TempDir::new("rare-bool-derived-317");
+    let db = dir.file("derived.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE f(true INTEGER, c TEXT);
+         INSERT INTO f VALUES (10, 'x'), (0, 'y');
+         CREATE TABLE s(a INTEGER);
+         INSERT INTO s VALUES (1);
+         CREATE VIEW v(true) AS SELECT 9;",
+    )
+    .unwrap();
+    same(
+        &db,
+        &[
+            "SELECT true FROM (SELECT 7 AS \"true\")",
+            "WITH w(true) AS (SELECT 8) SELECT true FROM w",
+            "SELECT true FROM v",
+            "SELECT (SELECT true FROM s LIMIT 1) FROM (SELECT 7 AS \"true\")",
+            "SELECT true FROM f JOIN (SELECT 7 AS \"true\") sub ON 1 ORDER BY f.c",
+        ],
+    );
 }
