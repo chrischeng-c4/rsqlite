@@ -13,10 +13,66 @@ use crate::sql::{Affinity, CompareOp, Expr};
 use crate::storage::Pager;
 use crate::value::Value;
 
+/// How a lookup finds matching rows of a table.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum LookupPlan {
+    Rowid,
+    Index { root_page: u32, affinity: Affinity },
+}
+
 /// The key that an equality term names: the rowid, or a column of the table.
 enum Target {
     Rowid,
     Column(usize),
+}
+
+/// The rows of `table` that `plan` finds for equality with `key`.
+///
+/// For `LookupPlan::Index`, rows come in index order (matching SQLite). A
+/// `NULL` key returns no rows without touching the index.
+pub(super) fn lookup_rows(
+    pager: &mut Pager,
+    table: &Table,
+    plan: LookupPlan,
+    key: Value,
+) -> Result<Rows> {
+    match plan {
+        LookupPlan::Rowid => {
+            let Some(rowid) = exact_rowid(key) else {
+                return Ok(Vec::new());
+            };
+            Ok(fetch_row(pager, table, rowid)?.into_iter().collect())
+        }
+        LookupPlan::Index {
+            root_page,
+            affinity,
+        } => {
+            if matches!(key, Value::Null) {
+                return Ok(Vec::new());
+            }
+            let affinities = [affinity];
+            let probe = [key];
+            let mut cursor = IndexCursor::new(root_page);
+            cursor.seek(pager, &probe, &affinities)?;
+            let mut rowids = Vec::new();
+            while let Some((stored, rowid)) = cursor.next_entry(pager)? {
+                if compare_index_keys(&stored, &probe, &affinities) != Ordering::Equal {
+                    break;
+                }
+                rowids.push(rowid);
+            }
+            let mut rows = Vec::with_capacity(rowids.len());
+            for rowid in rowids {
+                let Some(row) = fetch_row(pager, table, rowid)? else {
+                    return Err(Error::Corrupt(format!(
+                        "index entry for row {rowid} has no row in the table"
+                    )));
+                };
+                rows.push(row);
+            }
+            Ok(rows)
+        }
+    }
 }
 
 /// The rows that a rowid seek or an index of `table` finds for an equality
@@ -46,10 +102,7 @@ pub(super) fn index_rows(
         };
         match target {
             Target::Rowid => {
-                let Some(rowid) = exact_rowid(literal) else {
-                    return Ok(Some(Vec::new()));
-                };
-                return Ok(Some(fetch_row(pager, table, rowid)?.into_iter().collect()));
+                return Ok(Some(lookup_rows(pager, table, LookupPlan::Rowid, literal)?));
             }
             Target::Column(position)
                 if found_index.is_none() && !matches!(literal, Value::Null) =>
@@ -59,38 +112,20 @@ pub(super) fn index_rows(
                     .iter()
                     .find(|index| index.columns.first() == Some(&position))
                 {
-                    found_index = Some((index.root_page, position, literal));
+                    let plan = LookupPlan::Index {
+                        root_page: index.root_page,
+                        affinity: table.columns[position].affinity,
+                    };
+                    found_index = Some((plan, literal));
                 }
             }
             Target::Column(_) => {}
         }
     }
-    let Some((root, position, literal)) = found_index else {
+    let Some((plan, literal)) = found_index else {
         return Ok(None);
     };
-
-    let affinities = [table.columns[position].affinity];
-    let probe = [literal];
-    let mut cursor = IndexCursor::new(root);
-    cursor.seek(pager, &probe, &affinities)?;
-    let mut rowids = Vec::new();
-    while let Some((key, rowid)) = cursor.next_entry(pager)? {
-        if compare_index_keys(&key, &probe, &affinities) != Ordering::Equal {
-            break;
-        }
-        rowids.push(rowid);
-    }
-
-    let mut rows = Vec::with_capacity(rowids.len());
-    for rowid in rowids {
-        let Some(row) = fetch_row(pager, table, rowid)? else {
-            return Err(Error::Corrupt(format!(
-                "index entry for row {rowid} has no row in the table"
-            )));
-        };
-        rows.push(row);
-    }
-    Ok(Some(rows))
+    Ok(Some(lookup_rows(pager, table, plan, literal)?))
 }
 
 /// The row of `table` with `rowid`, or `None` when the table has no such row.

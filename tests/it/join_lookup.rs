@@ -226,6 +226,8 @@ fn join_kinds_types_aliases_and_affinities_match_the_reference() {
             // Non-alias column literally named rowid on the inner side.
             "SELECT o.id, tr.label FROM o JOIN tr ON tr.rowid = o.kt ORDER BY o.id",
             "SELECT o.id, tr.label FROM o LEFT JOIN tr ON tr.rowid = o.ki ORDER BY o.id",
+            // Two indexed equalities on the same inner table keep the first.
+            "SELECT o.id, p.id FROM o JOIN p ON p.k = o.ki AND p.txt = o.kt ORDER BY o.id, p.id",
             // 3-way joins (including LEFT followed by INNER, and ON referencing right table).
             "SELECT a.id, b.id, c.id FROM o a JOIN p b ON b.id = a.ki JOIN p c ON c.id = b.k ORDER BY a.id",
             "SELECT a.id, b.id, c.id FROM o a LEFT JOIN p b ON b.id = a.ki JOIN p c ON c.id = b.k ORDER BY a.id",
