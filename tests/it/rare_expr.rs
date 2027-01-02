@@ -387,8 +387,24 @@ fn limit_offset_and_escape_accept_true_and_false() {
         &[
             "SELECT a FROM s ORDER BY a LIMIT TRUE",
             "SELECT a FROM s ORDER BY a LIMIT FALSE",
+            "SELECT a FROM s ORDER BY a LIMIT +TRUE",
+            "SELECT a FROM s ORDER BY a LIMIT -TRUE",
+            "SELECT a FROM s ORDER BY a LIMIT (TRUE)",
+            "SELECT a FROM s ORDER BY a LIMIT -(TRUE)",
+            "SELECT a FROM s ORDER BY a LIMIT -(-TRUE)",
+            "SELECT a FROM s ORDER BY a LIMIT -(+(-TRUE))",
+            "SELECT a FROM s ORDER BY a LIMIT -FALSE",
+            "SELECT a FROM s ORDER BY a LIMIT ~FALSE",
+            "SELECT a FROM s ORDER BY a LIMIT ~TRUE",
             "SELECT a FROM s ORDER BY a LIMIT 2 OFFSET TRUE",
             "SELECT a FROM s ORDER BY a LIMIT 2 OFFSET FALSE",
+            "SELECT a FROM s ORDER BY a LIMIT 2 OFFSET +TRUE",
+            "SELECT a FROM s ORDER BY a LIMIT 2 OFFSET -TRUE",
+            "SELECT a FROM s ORDER BY a LIMIT 2 OFFSET -(FALSE)",
+            "SELECT a FROM s ORDER BY a LIMIT 2 OFFSET ~FALSE",
+            "SELECT a FROM s ORDER BY a LIMIT 2 OFFSET ~TRUE",
+            "SELECT a FROM s ORDER BY a LIMIT 2 OFFSET - -TRUE",
+            "SELECT a FROM s ORDER BY a LIMIT TRUE, -TRUE",
             "SELECT 'a' LIKE 'a' ESCAPE TRUE",
             "SELECT 'a' LIKE 'a' ESCAPE FALSE",
         ],
@@ -485,4 +501,32 @@ fn derived_tables_do_not_shadow_true_and_false() {
             "SELECT true FROM f JOIN (SELECT 7 AS \"true\") sub ON 1 ORDER BY f.c",
         ],
     );
+}
+
+#[test]
+fn upsert_with_true_and_false_columns_prefers_target_table() {
+    let twins = crate::write::Twins::new(
+        "rare-bool-upsert-true-317",
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, true INTEGER, c INTEGER);
+         INSERT INTO u VALUES (4, 1, 5);",
+    );
+    assert!(
+        twins.step("INSERT INTO u VALUES (4, 2, 9) ON CONFLICT(id) DO UPDATE SET c = true + 100")
+    );
+    assert!(
+        twins.step("INSERT INTO u VALUES (4, 2, 9) ON CONFLICT(id) DO UPDATE SET c = (1 IS TRUE)")
+    );
+    twins.compare(&["u"]);
+
+    let twins_false = crate::write::Twins::new(
+        "rare-bool-upsert-false-317",
+        "CREATE TABLE uf(id INTEGER PRIMARY KEY, false INTEGER, c INTEGER);
+         INSERT INTO uf VALUES (4, 0, 5);",
+    );
+    assert!(twins_false
+        .step("INSERT INTO uf VALUES (4, 1, 9) ON CONFLICT(id) DO UPDATE SET c = 99 WHERE false"));
+    assert!(twins_false.step(
+        "INSERT INTO uf VALUES (4, 1, 9) ON CONFLICT(id) DO UPDATE SET c = 99 WHERE NOT false"
+    ));
+    twins_false.compare(&["uf"]);
 }
