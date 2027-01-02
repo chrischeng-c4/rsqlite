@@ -1573,14 +1573,11 @@ fn run_resolved(
             .map(|expr| bind_condition(expr, tables, &mut None))
             .transpose()?,
     );
+    // When `has_right` is true, `raw_on_terms` is always empty because inner
+    // join `ON` clauses stay on their own `Link`.
     let mut raw_on_terms = Vec::new();
     for term in on_terms {
         split_bound_terms(term, &mut raw_on_terms);
-    }
-    if has_right {
-        for term in raw_on_terms.drain(..) {
-            filter.add(term);
-        }
     }
     let mut keys = Vec::new();
     for (position, term) in select.order_by.iter().enumerate() {
@@ -1652,20 +1649,25 @@ fn run_resolved(
     let mut placed_where: Vec<Vec<Bound>> = vec![Vec::new(); tables.len()];
     let mut placed_on: Vec<Vec<Bound>> = vec![Vec::new(); tables.len()];
     if place_terms {
+        // Terms that read no columns are already in `filter.constant` (via
+        // `Filter::new`). Any remaining term whose `bound_max_source` is `None`
+        // contains a `Bound::Subquery` kept alive for `RAISE`; it must run
+        // inside the loop (where `row.inner` is `Some`), at source 0, matching
+        // SQLite skipping the RAISE when source 0 is empty.
         if let Some(each_row) = filter.each_row.take() {
             let mut terms = Vec::new();
             split_bound_terms(each_row, &mut terms);
             for term in terms {
-                match bound_max_source(&term, schema, tables, &source_columns, cx) {
-                    None => filter.constant.push(term),
-                    Some(src) => placed_where[src].push(term),
-                }
+                let src = bound_max_source(&term, schema, tables, &source_columns, cx).unwrap_or(0);
+                placed_where[src].push(term);
             }
         }
         for term in raw_on_terms {
-            match bound_max_source(&term, schema, tables, &source_columns, cx) {
-                None => filter.constant.push(term),
-                Some(src) => placed_on[src].push(term),
+            if super::condition::is_constant(&term) {
+                filter.constant.push(term);
+            } else {
+                let src = bound_max_source(&term, schema, tables, &source_columns, cx).unwrap_or(0);
+                placed_on[src].push(term);
             }
         }
     }
@@ -2988,7 +2990,39 @@ mod tests {
             .unwrap();
         assert_eq!(res.rows, vec![vec![Value::Integer(10)]]);
         COUNT_AFTER.with(|c| assert_eq!(*c.borrow(), vec![3, 0]));
+        // Correlated subquery reading outer rowid places at outer source `a`.
+        COUNT_AFTER.with(|c| *c.borrow_mut() = vec![0, 0]);
+        COUNT_INNER.with(|c| c.set(0));
+        let res = db
+            .query("SELECT count(*) FROM a CROSS JOIN b WHERE (SELECT a.rowid) > 1")
+            .unwrap();
+        assert_eq!(res.rows, vec![vec![Value::Integer(10)]]);
+        COUNT_AFTER.with(|c| assert_eq!(*c.borrow(), vec![3, 0]));
         COUNT_INNER.with(|c| assert_eq!(c.get(), 3));
+
+        // Correlated subquery reading no outer column (kept due to RAISE) runs at
+        // source 0 without panicking, and skips when source 0 is empty.
+        db.query(
+            "CREATE TABLE lg(x INTEGER);
+             CREATE TABLE ea(x INTEGER);
+             CREATE TRIGGER tg_empty BEFORE INSERT ON lg BEGIN
+               SELECT count(*) FROM ea CROSS JOIN b WHERE (SELECT RAISE(ABORT, 'boom'));
+             END;",
+        )
+        .unwrap();
+        db.query("INSERT INTO lg VALUES (1)").unwrap();
+        db.query(
+            "CREATE TRIGGER tg_nonempty AFTER INSERT ON lg BEGIN
+               SELECT count(*) FROM a CROSS JOIN b WHERE (SELECT RAISE(ABORT, 'boom'));
+             END;",
+        )
+        .unwrap();
+        assert_eq!(
+            db.query("INSERT INTO lg VALUES (2)")
+                .unwrap_err()
+                .to_string(),
+            "boom"
+        );
     }
 
     #[test]
@@ -3032,6 +3066,26 @@ mod tests {
                 col1()
             )),
             Some(1)
+        );
+        assert_eq!(max_of(&Bound::And(col0(), col1())), Some(1));
+        assert_eq!(max_of(&Bound::Or(col0(), col1())), Some(1));
+        // safe_key_candidate rejects a rowid-alias equality with non-numeric conversion.
+        let mut aliased = Table::view("a", &["id".into()], &[Some(Affinity::Integer)]);
+        aliased.rowid_alias = Some(0);
+        let one_table = [
+            Table::view("o", &["x".into()], &[Some(Affinity::Text)]),
+            aliased,
+        ];
+        let one_cols = [0..1, 1..2];
+        let non_numeric_pk = Bound::Compare(
+            CompareOp::Eq,
+            Conversion::Text,
+            Box::new(Bound::Column(1)),
+            Box::new(Bound::Column(0)),
+        );
+        assert_eq!(
+            safe_key_candidate(&non_numeric_pk, &one_table, &one_cols, 1),
+            None
         );
         assert_eq!(
             max_of(&Bound::Pattern {

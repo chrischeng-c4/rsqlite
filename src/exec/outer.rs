@@ -561,10 +561,12 @@ mod probe_capture {
 
     pub(crate) fn record_actual(frame: &Outer, bound: &Bound) {
         let depth = outer_depth(Some(frame));
-        let read = match bound {
-            Bound::Column(col) => OuterRead::Column(*col),
-            Bound::Rowid(src) => OuterRead::Rowid(*src),
-            _ => return,
+        let read = if let Bound::Column(col) = bound {
+            OuterRead::Column(*col)
+        } else if let Bound::Rowid(src) = bound {
+            OuterRead::Rowid(*src)
+        } else {
+            return;
         };
         STACK.with(|s| {
             if let Some((_, reads)) = s.borrow_mut().iter_mut().rev().find(|(d, _)| *d == depth) {
@@ -605,7 +607,7 @@ mod tests {
         }
         let stmt = parse(outer_sql).unwrap().remove(0);
         let Statement::Select(select) = stmt else {
-            unreachable!("test query must be a SELECT");
+            panic!("expected SELECT");
         };
         let mut pager = Pager::open(&path).unwrap();
         pager.begin().unwrap();
