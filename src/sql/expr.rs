@@ -224,9 +224,23 @@ impl Parser<'_> {
 
     /// The bounds of `value [NOT] BETWEEN low AND high`. The low bound allows
     /// equality-level operators (`=`, `IN`, `IS`, `LIKE`, `BETWEEN`, ...) as in
-    /// SQLite; the high bound stays at the relational level.
+    /// SQLite; the high bound stays at the relational level. Nesting is charged
+    /// only when another `BETWEEN` appears directly inside `low`.
     fn between(&mut self, value: Expr, negated: bool) -> Result<Expr> {
-        let low = self.nested(Self::equality)?;
+        let was_low = std::mem::replace(&mut self.in_between_low, true);
+        if was_low {
+            if self.nesting == super::parser::MAX_NESTING {
+                self.in_between_low = was_low;
+                return Err(Error::Syntax("Recursion limit".to_string()));
+            }
+            self.nesting += 1;
+        }
+        let low = self.equality();
+        if was_low {
+            self.nesting -= 1;
+        }
+        self.in_between_low = was_low;
+        let low = low?;
         self.expect_keyword("AND")?;
         let high = self.relational()?;
         Ok(Expr::Between {

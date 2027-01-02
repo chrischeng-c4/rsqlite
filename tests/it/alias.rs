@@ -264,51 +264,59 @@ fn in_tail_between_low_bound_and_text_literal_alias_match_the_reference() {
 
 #[test]
 fn depth_limits_hold_for_in_tail_and_nested_between() {
-    let dir = TempDir::new("alias-depth-313");
-    let mut db = Database::open(dir.file("depth.db")).unwrap();
-    let in_chain = format!("SELECT 1 IN (1){}", " + 1".repeat(500));
-    let err = db.query(&in_chain).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "Expression tree is too large (maximum depth 500)"
-    );
+    // Deeply nested expressions need the documented 8 MiB stack in debug builds.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let dir = TempDir::new("alias-depth-313");
+            let mut db = Database::open(dir.file("depth.db")).unwrap();
+            let in_chain = format!("SELECT 1 IN (1){}", " + 1".repeat(500));
+            let err = db.query(&in_chain).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Expression tree is too large (maximum depth 500)"
+            );
 
-    let in_in_chain = format!("SELECT 1 IN (1){}", " + 1 IN (1)".repeat(260));
-    let err = db.query(&in_in_chain).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "Expression tree is too large (maximum depth 500)"
-    );
+            let in_in_chain = format!("SELECT 1 IN (1){}", " + 1 IN (1)".repeat(260));
+            let err = db.query(&in_in_chain).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Expression tree is too large (maximum depth 500)"
+            );
 
-    let nested_between = format!(
-        "SELECT 1{}{}",
-        " BETWEEN 1".repeat(110),
-        " AND 2".repeat(110)
-    );
-    let err = db.query(&nested_between).unwrap_err();
-    assert_eq!(err.to_string(), "Recursion limit");
+            let nested_between = format!(
+                "SELECT 1{}{}",
+                " BETWEEN 1".repeat(110),
+                " AND 2".repeat(110)
+            );
+            let err = db.query(&nested_between).unwrap_err();
+            assert_eq!(err.to_string(), "Recursion limit");
 
-    // A non-nested BETWEEN inside 99 parentheses must still work.
-    let parens = format!(
-        "SELECT {}3 BETWEEN 1 AND 5{}",
-        "(".repeat(99),
-        ")".repeat(99)
-    );
-    assert_eq!(
-        db.query(&parens).unwrap().rows,
-        vec![vec![rsqlite::Value::Integer(1)]]
-    );
+            // A non-nested BETWEEN inside 99 parentheses must still work.
+            let parens = format!(
+                "SELECT {}3 BETWEEN 1 AND 5{}",
+                "(".repeat(99),
+                ")".repeat(99)
+            );
+            assert_eq!(
+                db.query(&parens).unwrap().rows,
+                vec![vec![rsqlite::Value::Integer(1)]]
+            );
 
-    // Nested CASE inside a BETWEEN low bound must keep the full 99-level limit.
-    let mut case_expr = "1".to_string();
-    for _ in 0..98 {
-        case_expr = format!("CASE WHEN 1 THEN {case_expr} ELSE 0 END");
-    }
-    let case_between = format!("SELECT 3 BETWEEN {case_expr} AND 5");
-    assert_eq!(
-        db.query(&case_between).unwrap().rows,
-        vec![vec![rsqlite::Value::Integer(1)]]
-    );
+            // Nested CASE inside a BETWEEN low bound must keep the full 99-level limit.
+            let mut case_expr = "1".to_string();
+            for _ in 0..98 {
+                case_expr = format!("CASE WHEN 1 THEN {case_expr} ELSE 0 END");
+            }
+            let case_between = format!("SELECT 3 BETWEEN {case_expr} AND 5");
+            assert_eq!(
+                db.query(&case_between).unwrap().rows,
+                vec![vec![rsqlite::Value::Integer(1)]]
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
