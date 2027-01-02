@@ -1,19 +1,28 @@
-//! The rows that an index finds for an equality in `WHERE`.
+//! The rows that a rowid seek or an index finds for an equality in `WHERE`.
 
 use std::cmp::Ordering;
 
+use super::compare::{compare_values, convert_for_affinity};
+use super::expr::ROWID_NAMES;
 use super::select::Rows;
 use super::table::Table;
 use crate::btree::{compare_index_keys, IndexCursor, TableCursor};
 use crate::error::{Error, Result};
 use crate::format::decode_record;
-use crate::sql::{CompareOp, Expr};
+use crate::sql::{Affinity, CompareOp, Expr};
 use crate::storage::Pager;
 use crate::value::Value;
 
-/// The rows that an index of `table` finds for an equality `column = literal`
-/// of `where_clause`, where `column` is the first column of the index. `None`
-/// when no such equality exists, and the caller reads every row.
+/// The key that an equality term names: the rowid, or a column of the table.
+enum Target {
+    Rowid,
+    Column(usize),
+}
+
+/// The rows that a rowid seek or an index of `table` finds for an equality
+/// `column = literal` of `where_clause`, where `column` is the rowid (or its
+/// `INTEGER PRIMARY KEY` alias) or the first column of the index. `None` when
+/// no such equality exists, and the caller reads every row.
 ///
 /// The other terms of `WHERE` stay in the filter of the query, which runs on
 /// each row returned here. So the rows returned must hold every row that can
@@ -28,15 +37,35 @@ pub(super) fn index_rows(
     };
     let mut terms = Vec::new();
     terms_of(expr, &mut terms);
-    let found = terms.iter().find_map(|term| {
-        let (position, literal) = key_term(term, table)?;
-        let index = table
-            .indexes
-            .iter()
-            .find(|index| index.columns.first() == Some(&position))?;
-        Some((index.root_page, position, literal))
-    });
-    let Some((root, position, literal)) = found else {
+    // Prefer a rowid equality over an index equality: a rowid seek reads one
+    // path of the table tree and at most one row.
+    let mut found_index = None;
+    for term in terms {
+        let Some((target, literal)) = key_term(term, table) else {
+            continue;
+        };
+        match target {
+            Target::Rowid => {
+                let Some(rowid) = exact_rowid(literal) else {
+                    return Ok(Some(Vec::new()));
+                };
+                return Ok(Some(fetch_row(pager, table, rowid)?.into_iter().collect()));
+            }
+            Target::Column(position)
+                if found_index.is_none() && !matches!(literal, Value::Null) =>
+            {
+                if let Some(index) = table
+                    .indexes
+                    .iter()
+                    .find(|index| index.columns.first() == Some(&position))
+                {
+                    found_index = Some((index.root_page, position, literal));
+                }
+            }
+            Target::Column(_) => {}
+        }
+    }
+    let Some((root, position, literal)) = found_index else {
         return Ok(None);
     };
 
@@ -52,23 +81,47 @@ pub(super) fn index_rows(
         rowids.push(rowid);
     }
 
-    let encoding = pager.header().text_encoding;
     let mut rows = Vec::with_capacity(rowids.len());
     for rowid in rowids {
-        let mut cursor = TableCursor::new(table.root_page);
-        cursor.seek(pager, rowid)?;
-        let payload = match cursor.next_row(pager)? {
-            Some((found, payload)) if found == rowid => payload,
-            _ => {
-                return Err(Error::Corrupt(format!(
-                    "index entry for row {rowid} has no row in the table"
-                )))
-            }
+        let Some(row) = fetch_row(pager, table, rowid)? else {
+            return Err(Error::Corrupt(format!(
+                "index entry for row {rowid} has no row in the table"
+            )));
         };
-        let values = table.row(rowid, decode_record(&payload, encoding)?)?;
-        rows.push((rowid, values));
+        rows.push(row);
     }
     Ok(Some(rows))
+}
+
+/// The row of `table` with `rowid`, or `None` when the table has no such row.
+fn fetch_row(pager: &mut Pager, table: &Table, rowid: i64) -> Result<Option<(i64, Vec<Value>)>> {
+    let mut cursor = TableCursor::new(table.root_page);
+    cursor.seek(pager, rowid)?;
+    let Some((found, payload)) = cursor.next_row(pager)? else {
+        return Ok(None);
+    };
+    if found != rowid {
+        return Ok(None);
+    }
+    let encoding = pager.header().text_encoding;
+    let values = table.row(rowid, decode_record(&payload, encoding)?)?;
+    Ok(Some((rowid, values)))
+}
+
+/// The one integer rowid that equals `value` with integer affinity, or `None`
+/// when no integer equals it.
+fn exact_rowid(value: Value) -> Option<i64> {
+    let converted = convert_for_affinity(value, Affinity::Integer);
+    match converted {
+        Value::Integer(rowid) => Some(rowid),
+        Value::Real(real)
+            if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&real) =>
+        {
+            let rowid = real as i64;
+            (compare_values(&Value::Integer(rowid), &converted) == Ordering::Equal).then_some(rowid)
+        }
+        _ => None,
+    }
 }
 
 /// The terms of an `AND` chain, in the order of the SQL text.
@@ -92,10 +145,10 @@ pub(super) fn constant(expr: &Expr) -> Option<&Value> {
     }
 }
 
-/// The position of the column and the value of a term `column = literal`
-/// (either order) of `table`. `None` for any other term, for a `NULL` value,
+/// The target (rowid or column position) and the value of a term
+/// `column = literal` (either order) of `table`. `None` for any other term
 /// and for a column of another table.
-fn key_term(term: &Expr, table: &Table) -> Option<(usize, Value)> {
+fn key_term(term: &Expr, table: &Table) -> Option<(Target, Value)> {
     let Expr::Compare(CompareOp::Eq, left, right) = term else {
         return None;
     };
@@ -105,14 +158,18 @@ fn key_term(term: &Expr, table: &Table) -> Option<(usize, Value)> {
         }
         _ => return None,
     };
-    if matches!(literal, Value::Null) {
-        return None;
-    }
     if let Some(qualifier) = qualifier {
         if !qualifier.eq_ignore_ascii_case(&table.name) {
             return None;
         }
     }
-    let position = table.column_index(name)?;
-    Some((position, literal.clone()))
+    let target = match table.column_index(name) {
+        Some(position) if table.rowid_alias == Some(position) => Target::Rowid,
+        Some(position) => Target::Column(position),
+        None if table.has_rowid() && ROWID_NAMES.iter().any(|r| name.eq_ignore_ascii_case(r)) => {
+            Target::Rowid
+        }
+        None => return None,
+    };
+    Some((target, literal.clone()))
 }

@@ -255,8 +255,7 @@ fn a_qualifier_of_another_table_gives_no_index_rows() {
 }
 
 /// A table of `rows` rows with an `INTEGER PRIMARY KEY` (`id`), an indexed
-/// column `k` (`i % 500`), and a 200-byte text column `c` so the rows span
-/// many pages.
+/// column `k` (`i`), and a 200-byte text column `c` so the rows span many pages.
 fn rowid_table_setup(rows: usize) -> String {
     let mut parts = vec![
         "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, c TEXT);".to_string(),
@@ -265,7 +264,7 @@ fn rowid_table_setup(rows: usize) -> String {
     for start in (1..=rows).step_by(500) {
         let end = (start + 499).min(rows);
         let values: Vec<String> = (start..=end)
-            .map(|i| format!("({i}, {}, '{i:0>200}')", i % 500))
+            .map(|i| format!("({i}, {i}, '{i:0>200}')"))
             .collect();
         parts.push(format!("INSERT INTO t VALUES {};", values.join(",")));
     }
@@ -340,11 +339,11 @@ fn rowid_lookup_reads_one_path_in_select_update_and_delete() {
     let total_update_k = reads(&mut db, "UPDATE t SET c = 'updated' WHERE k = 79");
     let write_update_k = total_update_k.saturating_sub(find_update_k);
     assert!(
-        find_update_k * 5 < scan,
+        find_update_k <= 20,
         "UPDATE find by index read {find_update_k} pages (scan {scan})"
     );
     assert!(
-        write_update_k * 5 < scan,
+        write_update_k <= 20,
         "UPDATE write by index read {write_update_k} extra pages (scan {scan})"
     );
 
@@ -352,11 +351,11 @@ fn rowid_lookup_reads_one_path_in_select_update_and_delete() {
     let total_delete_k = reads(&mut db, "DELETE FROM t WHERE k = 80");
     let write_delete_k = total_delete_k.saturating_sub(find_delete_k);
     assert!(
-        find_delete_k * 5 < scan,
+        find_delete_k <= 20,
         "DELETE find by index read {find_delete_k} pages (scan {scan})"
     );
     assert!(
-        write_delete_k * 5 < scan,
+        write_delete_k <= 20,
         "DELETE write by index read {write_delete_k} extra pages (scan {scan})"
     );
 }

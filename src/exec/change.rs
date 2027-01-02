@@ -1,5 +1,5 @@
-//! `DELETE` and `UPDATE`: a full scan of one table, then a change to each
-//! row that the `WHERE` keeps.
+//! `DELETE` and `UPDATE`: find the matching rows of one table (by rowid, by
+//! index, or with a full scan), then change each row that the `WHERE` keeps.
 
 use super::compare::apply_affinity;
 use super::condition::Filter;
@@ -9,6 +9,7 @@ use super::insert::{
 };
 use super::instead::{delete_view, find_view, update_view};
 use super::keys::{delete_keys, insert_keys};
+use super::lookup::index_rows;
 use super::returning::returning_rows;
 use super::select::QueryResult;
 use super::table::Table;
@@ -21,15 +22,15 @@ use crate::sql::{Affinity, ConflictAction, Delete, Expr, TriggerTime, Update};
 use crate::storage::Pager;
 use crate::value::Value;
 
-/// The rows of `table` that `filter` keeps: the rowid and the values of the
-/// columns. The scan is complete before the first change.
+/// The rows of `table` that `where_clause` keeps: the rowid and the values of
+/// the columns. All rows are collected before the first change.
 fn matching(
     pager: &mut Pager,
     table: &Table,
-    filter: &Option<Expr>,
+    where_clause: &Option<Expr>,
 ) -> Result<Vec<(i64, Vec<Value>)>> {
     let filter = Filter::new(
-        filter
+        where_clause
             .as_ref()
             .map(|expr| bind_condition(expr, std::slice::from_ref(table), &mut None))
             .transpose()?,
@@ -37,6 +38,20 @@ fn matching(
     // The terms that read nothing of the rows run once, before the rows.
     if !filter.constant_holds()? {
         return Ok(Vec::new());
+    }
+    if let Some(candidates) = index_rows(pager, table, where_clause.as_ref())? {
+        let mut rows = Vec::new();
+        for (rowid, values) in candidates {
+            let row = Row {
+                rowids: &[Some(rowid)],
+                values: &values,
+                inner: None,
+            };
+            if filter.row_holds(&row)? {
+                rows.push((rowid, values));
+            }
+        }
+        return Ok(rows);
     }
     let encoding = pager.header().text_encoding;
     let mut cursor = TableCursor::new(table.root_page);

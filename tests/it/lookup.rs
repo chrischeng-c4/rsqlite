@@ -55,7 +55,7 @@ fn setup_large(dir: &TempDir) -> std::path::PathBuf {
         "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b TEXT);
          CREATE INDEX t_k ON t(k);
          WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20000)
-           INSERT INTO t SELECT i, i % 500, printf('%0200d', i) FROM q;
+           INSERT INTO t SELECT i, i, printf('%0200d', i) FROM q;
          CREATE TABLE s(x INTEGER);
          CREATE TRIGGER s_after AFTER INSERT ON s BEGIN
            UPDATE t SET b = 'tr' WHERE id = NEW.x;
@@ -144,11 +144,11 @@ fn select_update_and_delete_read_one_path_on_20000_rows() {
     let total_upd_k = reads(&mut db, "UPDATE t SET b = 'changed' WHERE k = 79");
     let write_upd_k = total_upd_k.saturating_sub(find_upd_k);
     assert!(
-        find_upd_k * 5 < scan,
+        find_upd_k <= 20,
         "UPDATE find by index read {find_upd_k} pages (scan {scan})"
     );
     assert!(
-        write_upd_k * 5 < scan,
+        write_upd_k <= 20,
         "UPDATE write by index read {write_upd_k} extra pages (scan {scan})"
     );
 
@@ -156,11 +156,11 @@ fn select_update_and_delete_read_one_path_on_20000_rows() {
     let total_del_k = reads(&mut db, "DELETE FROM t WHERE k = 80");
     let write_del_k = total_del_k.saturating_sub(find_del_k);
     assert!(
-        find_del_k * 5 < scan,
+        find_del_k <= 20,
         "DELETE find by index read {find_del_k} pages (scan {scan})"
     );
     assert!(
-        write_del_k * 5 < scan,
+        write_del_k <= 20,
         "DELETE write by index read {write_del_k} extra pages (scan {scan})"
     );
 
