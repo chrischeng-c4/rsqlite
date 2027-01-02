@@ -41,7 +41,7 @@ rollback journal, limits for the depth of statements, views and triggers, the
 sync of the folder of a new file, and the side files of a linked database
 beside its real file. The next
 milestones add the features of [Not supported](#not-supported). See the
-[issues](https://github.com/faberline/rsqlite/issues).
+[issues](https://github.com/chrischeng-c4/rsqlite/issues).
 
 What exists:
 
@@ -449,16 +449,19 @@ for each line. The number is the issue that adds the feature.
 - Indexes: `WITHOUT ROWID`, a descending index column, `COLLATE` and
   expressions in an index, and a partial index.
 - The other functions, `COLLATE` and a default that is `CURRENT_TIME`,
-  `CURRENT_DATE` or `CURRENT_TIMESTAMP`
-  ([#29](https://github.com/faberline/rsqlite/issues/29)).
+  `CURRENT_DATE` or `CURRENT_TIMESTAMP` (date and time functions and these
+  defaults: [#348](https://github.com/chrischeng-c4/rsqlite/issues/348); no
+  open issue for the rest).
 - The `PRAGMA` statements other than `journal_mode`, `wal_checkpoint` and
-  `secure_delete`
-  ([#30](https://github.com/faberline/rsqlite/issues/30)).
+  `secure_delete` (no open issue yet).
 - `ALTER TABLE ... DROP COLUMN` and `RENAME COLUMN` and
-  `STRICT` ([#34](https://github.com/faberline/rsqlite/issues/34)).
-- `WITH` before `INSERT`, `UPDATE` or `DELETE`, `CREATE TABLE ... AS SELECT`,
+  `STRICT` (no open issue yet).
+- `WITH` before `INSERT`, `UPDATE` or `DELETE`
+  ([#350](https://github.com/chrischeng-c4/rsqlite/issues/350)),
+  `CREATE TABLE ... AS SELECT`
+  ([#351](https://github.com/chrischeng-c4/rsqlite/issues/351)),
   an aggregate of an outer query in a subquery, and an outer result column
-  alias in a subquery ([#35](https://github.com/faberline/rsqlite/issues/35)).
+  alias in a subquery (no open issue for the last two).
 - No issue yet: `SAVEPOINT`,
   `ATTACH`, `EXPLAIN`, `NULLS FIRST`, `RETURNING` on a view, `CREATE TEMP TRIGGER` and a trigger on a temp table,
   `CREATE VIRTUAL TABLE`, `NATURAL` joins,

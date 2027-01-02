@@ -1,6 +1,6 @@
 # Contributing
 
-Issue work goes through the `aw` CLI (`aw claim`, the work, `aw report`), as [AGENTS.md](AGENTS.md) says.
+Issue work goes through a git worktree, a branch, a push and a draft pull request with `gh`, as [AGENTS.md](AGENTS.md) says.
 
 ## Brief
 
