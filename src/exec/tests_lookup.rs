@@ -471,3 +471,36 @@ fn index_rows_handles_rowid_terms_directly() {
             .is_none()
     );
 }
+
+#[test]
+fn composite_index_returns_rows_in_rowid_order() {
+    let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+    db.query(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+         CREATE INDEX i ON t(k, b);
+         INSERT INTO t VALUES (1, 5, 20), (2, 5, 10);",
+    )
+    .unwrap();
+    let err = db
+        .query("UPDATE t SET id = id + 1 WHERE k = 5")
+        .unwrap_err();
+    assert_eq!(err.to_string(), "UNIQUE constraint failed: t.id");
+    assert_eq!(
+        db.query("DELETE FROM t WHERE k = 5 RETURNING id")
+            .unwrap()
+            .rows,
+        vec![vec![Value::Integer(1)], vec![Value::Integer(2)]]
+    );
+}
+
+#[test]
+fn missing_rowid_does_not_read_next_row_overflow_pages() {
+    let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+    db.query(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB);
+         INSERT INTO t VALUES (1, zeroblob(100)), (78, zeroblob(102400)), (99, zeroblob(100));",
+    )
+    .unwrap();
+    let count = reads(&mut db, "SELECT id FROM t WHERE id = 77");
+    assert!(count <= 3, "missing rowid read {count} pages");
+}

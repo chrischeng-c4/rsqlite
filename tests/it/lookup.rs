@@ -228,7 +228,8 @@ fn rowid_values_match_the_reference() {
     ]);
     crate::differential::same_all(&db, &selects);
 
-    // The same probes in UPDATE and DELETE.
+    // The same probes in UPDATE and DELETE, each starting from a fresh copy
+    // so an earlier match cannot mask a later probe.
     let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b TEXT);
         CREATE INDEX t_k ON t(k);
         INSERT INTO t VALUES
@@ -238,15 +239,103 @@ fn rowid_values_match_the_reference() {
           (9007199254740992, 4, 'two53'),
           (9007199254740993, 5, 'two53plus1'),
           (9223372036854775807, 6, 'max');";
-    let twins = Twins::new("lookup-values-write", setup);
-    for probe in probes {
-        assert!(twins.step(&format!("UPDATE t SET b = b || '!' WHERE id = {probe}")));
+    for (index, probe) in probes.iter().enumerate() {
+        let upd_twins = Twins::new(&format!("lookup-val-upd-{index}"), setup);
+        assert!(upd_twins.step(&format!("UPDATE t SET b = b || '!' WHERE id = {probe}")));
+        upd_twins.compare(&["t"]);
+
+        let del_twins = Twins::new(&format!("lookup-val-del-{index}"), setup);
+        assert!(del_twins.step(&format!("DELETE FROM t WHERE id = {probe}")));
+        del_twins.compare(&["t"]);
     }
-    twins.compare(&["t"]);
-    for probe in probes {
-        assert!(twins.step(&format!("DELETE FROM t WHERE id = {probe}")));
+}
+
+#[test]
+fn composite_index_preserves_rowid_order_on_write() {
+    let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+        CREATE INDEX i ON t(k, b);
+        INSERT INTO t VALUES (1, 5, 20), (2, 5, 10);";
+    // Moving rowid +1 must fail on row 1 -> 2, not succeed by moving row 2 first.
+    let err_twins = Twins::new("lookup-comp-err", setup);
+    assert!(!err_twins.step("UPDATE t SET id = id + 1 WHERE k = 5"));
+    err_twins.compare(&["t"]);
+
+    // UPDATE OR IGNORE must skip row 1 and move row 2 -> 3.
+    let ign_twins = Twins::new("lookup-comp-ign", setup);
+    assert!(ign_twins.step("UPDATE OR IGNORE t SET id = id + 1 WHERE k = 5"));
+    ign_twins.compare(&["t"]);
+
+    // DELETE ... RETURNING id must emit rowids in ascending order (1, 2).
+    let dir = TempDir::new("lookup-comp-ret");
+    let ret_db = dir.file("ret.db");
+    reference::exec(&ret_db, setup).unwrap();
+    let want = reference::query(&ret_db, "DELETE FROM t WHERE k = 5 RETURNING id").unwrap();
+    let ret_ours = dir.file("ret_ours.db");
+    reference::exec(&ret_ours, setup).unwrap();
+    let got: Vec<Vec<reference::Val>> = Database::open(&ret_ours)
+        .unwrap()
+        .query("DELETE FROM t WHERE k = 5 RETURNING id")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| row.iter().map(reference::to_val).collect())
+        .collect();
+    assert_eq!(got, want);
+
+    // AFTER DELETE trigger must fire in ascending rowid order (1, 2).
+    let trig_setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+        CREATE INDEX i ON t(k, b);
+        CREATE TABLE log(id INTEGER);
+        CREATE TRIGGER t_del AFTER DELETE ON t BEGIN
+          INSERT INTO log VALUES (OLD.id);
+        END;
+        INSERT INTO t VALUES (1, 5, 20), (2, 5, 10);";
+    let trig_twins = Twins::new("lookup-comp-trig", trig_setup);
+    assert!(trig_twins.step("DELETE FROM t WHERE k = 5"));
+    trig_twins.compare(&["t", "log"]);
+
+    // Real UNIQUE conflict with UPDATE OR IGNORE through a composite index.
+    let uniq_setup = "CREATE TABLE u(id INTEGER PRIMARY KEY, k INTEGER, e INTEGER UNIQUE);
+        CREATE INDEX u_ke ON u(k, e);
+        INSERT INTO u VALUES (1, 5, 20), (2, 5, 10);";
+    let uniq_twins = Twins::new("lookup-uniq-ign", uniq_setup);
+    assert!(uniq_twins.step("UPDATE OR IGNORE u SET e = 9 WHERE k = 5"));
+    uniq_twins.compare(&["u"]);
+}
+
+#[test]
+fn missing_rowid_before_overflow_row_reads_only_tree_path() {
+    let dir = TempDir::new("lookup-missing-overflow");
+    let db_path = dir.file("overflow.db");
+    reference::exec(
+        &db_path,
+        "PRAGMA page_size = 4096;
+         CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB);
+         WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20001)
+           INSERT INTO t SELECT i, zeroblob(100) FROM q WHERE i != 77;
+         UPDATE t SET b = zeroblob(1048576) WHERE id = 78;",
+    )
+    .unwrap();
+    let mut db = Database::open(&db_path).unwrap();
+    let root_row = db
+        .query("SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 't'")
+        .unwrap();
+    let root_page = match root_row.rows[0][0] {
+        rsqlite::Value::Integer(p) => p as u32,
+        ref other => panic!("unexpected rootpage: {other:?}"),
+    };
+    let max_reads = table_tree_depth(&db_path, root_page) + 1;
+    for sql in [
+        "SELECT id FROM t WHERE id = 77",
+        "UPDATE t SET b = x'' WHERE id = 77",
+        "DELETE FROM t WHERE id = 77",
+    ] {
+        let count = reads(&mut db, sql);
+        assert!(
+            count <= max_reads,
+            "{sql}: read {count} pages, expected <= {max_reads}"
+        );
     }
-    twins.compare(&["t"]);
 }
 
 #[test]
