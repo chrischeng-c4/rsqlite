@@ -630,12 +630,18 @@ These are the differences in the features that `rsqlite` has.
     (`Error::Busy`) at once. The caller tries again. A failed `COMMIT` keeps
     the transaction, and a later `COMMIT` can work. A failed statement
     outside `BEGIN` changes nothing.
-  - With a rollback journal, a busy `COMMIT` keeps the pending byte lock
-    until the transaction commits or rolls back, so new readers cannot start
-    while present readers finish. This holds for connections of the same
-    process and for other programs. When the database file did not exist at
-    the first change, a busy `COMMIT` keeps no lock: when another program
-    makes the database first, only a `ROLLBACK` ends the transaction.
+  - With a rollback journal, a busy `COMMIT` from `RESERVED` keeps the
+    pending byte lock when it acquired that byte, until the transaction
+    commits or rolls back. New readers cannot start while present readers
+    finish. This holds for other connections of the same process and for
+    other programs. If the pending byte itself is busy (another program holds
+    it briefly to take `SHARED`), the lock stays at `RESERVED` and new
+    readers can still start. On an I/O error, `PENDING` is released. If
+    another connection of a process already holds `SHARED`, a new reader in
+    that same process can still start while another process holds `PENDING`,
+    as in SQLite 3.54.1. When the database file did not exist at the first
+    change, a busy `COMMIT` keeps no lock: when another program makes the
+    database first, only a `ROLLBACK` ends the transaction.
   - With a rollback journal, `BEGIN` takes SHARED at once, and the lock stays
     until `COMMIT` or `ROLLBACK`.
   - On unix, database and `-shm` handles share file descriptors by device

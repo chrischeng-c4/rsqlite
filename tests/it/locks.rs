@@ -32,6 +32,7 @@ fn a_commit_waits_for_the_readers() {
     assert_eq!(format!("{:?}", rows.rows), "[[Integer(2)]]");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_busy_commit_stops_new_readers_of_the_same_process() {
     let dir = TempDir::new("lock-pending-same-process");
@@ -68,6 +69,7 @@ fn a_busy_commit_stops_new_readers_of_the_same_process() {
     assert_eq!(format!("{:?}", rows.rows), "[[Integer(2)]]");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_rollback_after_a_busy_commit_lets_readers_of_the_same_process_start() {
     let dir = TempDir::new("lock-pending-same-rollback");

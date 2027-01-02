@@ -884,11 +884,11 @@ fn a_busy_exclusive_from_none_or_shared_releases_pending() {
     writer.lock(Level::Shared).unwrap();
     assert!(is_busy(writer.lock(Level::Exclusive)));
     assert!(other_can_range(&path, 'w', PENDING_BYTE, 1));
+    drop(holder);
     assert!(!other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
     newcomer.lock(Level::Shared).unwrap();
     newcomer.unlock(Level::None);
     writer.unlock(Level::None);
-    drop(holder);
 
     // From NONE, blocked by a handle of this process: nothing stays.
     reader.lock(Level::Shared).unwrap();
@@ -941,5 +941,52 @@ fn a_competing_exclusive_lock_keeps_the_other_handles_write_lock() {
     other.unlock(Level::None);
     writer.lock(Level::Exclusive).unwrap();
     drop((writer, other, newcomer));
+    assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+}
+
+#[test]
+fn an_io_error_after_taking_pending_releases_pending() {
+    let dir = TempDir::new("lock-pending-io-error");
+    let path = dir.file("a.db");
+    let mut writer = Locked::join(open(&path)).unwrap();
+    let mut reader = Locked::join(open(&path)).unwrap();
+    let mut newcomer = Locked::join(open(&path)).unwrap();
+
+    let is_injected =
+        |r: crate::error::Result<()>| matches!(&r, Err(Error::Io(m)) if m == "injected");
+
+    // From RESERVED, an I/O error on the shared range releases PENDING and keeps RESERVED.
+    writer.lock(Level::Reserved).unwrap();
+    assert!(is_injected(writer.take_exclusive_with_shared_lock(
+        |_| Err(Error::Io("injected".into()))
+    )));
+    assert!(other_can_range(&path, 'r', PENDING_BYTE, 1));
+    assert!(!other_can_range(&path, 'w', RESERVED_BYTE, 1));
+    newcomer.lock(Level::Shared).unwrap();
+    newcomer.unlock(Level::None);
+
+    // From PENDING (after a busy EXCLUSIVE), an I/O error releases PENDING and keeps RESERVED.
+    reader.lock(Level::Shared).unwrap();
+    assert!(is_busy(writer.lock(Level::Exclusive)));
+    assert!(!other_can_range(&path, 'r', PENDING_BYTE, 1));
+    reader.unlock(Level::None);
+    assert!(is_injected(writer.take_exclusive_with_shared_lock(
+        |_| Err(Error::Io("injected".into()))
+    )));
+    assert!(other_can_range(&path, 'r', PENDING_BYTE, 1));
+    assert!(!other_can_range(&path, 'w', RESERVED_BYTE, 1));
+    newcomer.lock(Level::Shared).unwrap();
+    newcomer.unlock(Level::None);
+    writer.unlock(Level::None);
+
+    // From SHARED, an I/O error releases PENDING and keeps SHARED.
+    writer.lock(Level::Shared).unwrap();
+    assert!(is_injected(writer.take_exclusive_with_shared_lock(
+        |_| Err(Error::Io("injected".into()))
+    )));
+    assert!(other_can_range(&path, 'w', PENDING_BYTE, 1));
+    assert!(other_can_range(&path, 'w', RESERVED_BYTE, 1));
+    assert!(!other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
+    drop((writer, reader, newcomer));
     assert!(other_can_range(&path, 'w', SHARED_FIRST, SHARED_SIZE));
 }

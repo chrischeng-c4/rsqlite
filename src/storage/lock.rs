@@ -332,8 +332,11 @@ impl Locked {
         Ok(())
     }
 
-    /// Take the lock `want` or a stronger one. A lock that another user
-    /// holds gives [`Error::Busy`], and the level stays as it was.
+    /// Take the lock `want` or a stronger one. When another user holds a
+    /// lock, the result is [`Error::Busy`]. From `RESERVED`, a busy
+    /// `EXCLUSIVE` call keeps `PENDING` when it acquired the pending byte,
+    /// and stays at `RESERVED` when the pending byte itself was busy. From
+    /// below `RESERVED`, or on an I/O error, the pending byte does not stay.
     pub fn lock(&mut self, want: Level) -> Result<()> {
         if self.level >= want {
             return Ok(());
@@ -391,12 +394,29 @@ impl Locked {
     }
 
     /// From SHARED or RESERVED: the write lock on the pending byte, then on
-    /// the shared range. On a busy result the pending byte stays, so no new
-    /// reader starts. [`Locked::lock`] drops it when the handle started below
-    /// RESERVED.
+    /// the shared range. When the pending byte was acquired and the shared
+    /// range is busy, `PENDING` stays so no new reader starts. When the
+    /// pending byte itself is busy, the lock stays as it was. [`Locked::lock`]
+    /// drops locks acquired by the call when the handle started below
+    /// RESERVED. On an I/O error during the shared-range lock, `PENDING` is
+    /// released and the level goes back to `RESERVED` (or lower when started
+    /// below `RESERVED`).
     fn take_exclusive(&mut self) -> Result<()> {
+        self.take_exclusive_with(|file| set(file, Kind::Write, SHARED_FIRST, SHARED_SIZE))
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_exclusive_with_shared_lock(
+        &mut self,
+        lock_shared: fn(&File) -> Result<bool>,
+    ) -> Result<()> {
+        self.take_exclusive_with(lock_shared)
+    }
+
+    fn take_exclusive_with(&mut self, lock_shared: fn(&File) -> Result<bool>) -> Result<()> {
         let mut table = table();
         let entry = entry(&mut table, self.key);
+        let prev = self.level;
         if self.level < Level::Pending {
             if self.level != entry.level {
                 return Err(busy());
@@ -407,12 +427,26 @@ impl Locked {
             entry.level = Level::Pending;
             self.level = Level::Pending;
         }
-        if entry.shared > 1 || !set(self.file(), Kind::Write, SHARED_FIRST, SHARED_SIZE)? {
+        if entry.shared > 1 {
             return Err(busy());
         }
-        entry.level = Level::Exclusive;
-        self.level = Level::Exclusive;
-        Ok(())
+        match lock_shared(self.file()) {
+            Ok(true) => {
+                entry.level = Level::Exclusive;
+                self.level = Level::Exclusive;
+                Ok(())
+            }
+            Ok(false) => Err(busy()),
+            Err(err) => {
+                // Only Busy keeps PENDING. Restore RESERVED (or the lower
+                // level when started below RESERVED) after an I/O error.
+                let restore = prev.min(Level::Reserved);
+                let _ = set(self.file(), Kind::Free, PENDING_BYTE, 1);
+                entry.level = restore;
+                self.level = restore;
+                Err(err)
+            }
+        }
     }
 
     /// Go down to the level `to`: SHARED keeps the read lock, NONE drops
