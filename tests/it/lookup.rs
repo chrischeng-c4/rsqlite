@@ -573,3 +573,150 @@ fn trigger_bodies_match_the_reference() {
         twins.compare(&["t", "s", "log"]);
     }
 }
+
+#[test]
+fn utf16_index_lookups_match_the_reference() {
+    for (label, encoding) in [("utf16le", "UTF-16le"), ("utf16be", "UTF-16be")] {
+        // File 1: ASCII keys in a multi-page index (2000 rows).
+        let ascii_dir = TempDir::new(&format!("lookup-{label}-ascii"));
+        let ascii_db = ascii_dir.file("ascii.db");
+        reference::exec(
+            &ascii_db,
+            &format!(
+                "PRAGMA encoding = '{encoding}';
+                 CREATE TABLE p(id INTEGER PRIMARY KEY, k TEXT, v TEXT);
+                 CREATE INDEX p_k ON p(k);
+                 CREATE TABLE u(k TEXT UNIQUE, v TEXT);
+                 CREATE TABLE tpk(k TEXT PRIMARY KEY, v TEXT);
+                 CREATE TABLE nt(n INTEGER, k TEXT, v TEXT);
+                 CREATE INDEX nt_nk ON nt(n, k);
+                 CREATE TABLE ut(k, v);
+                 CREATE INDEX ut_k ON ut(k);
+                 WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 2000)
+                   INSERT INTO p SELECT i, 'key' || i, 'val' || i FROM q;
+                 INSERT INTO u SELECT k, v FROM p WHERE id <= 200;
+                 INSERT INTO tpk SELECT k, v FROM p WHERE id <= 200;
+                 INSERT INTO nt SELECT id, k, v FROM p WHERE id <= 200;
+                 INSERT INTO ut SELECT k, v FROM p WHERE id <= 200;
+                 CREATE TABLE o(k TEXT);
+                 INSERT INTO o VALUES ('key7'), ('key1999'), ('missing');"
+            ),
+        )
+        .unwrap();
+        same(
+            &ascii_db,
+            &[
+                "SELECT v FROM p WHERE k = 'key7'",
+                "SELECT v FROM p WHERE k = 'key1999'",
+                "SELECT v FROM p WHERE k = 'missing'",
+                "SELECT v FROM p WHERE +k = 'key7'",
+                "SELECT v FROM p WHERE k = NULL",
+                "SELECT v FROM u WHERE k = 'key7'",
+                "SELECT v FROM u WHERE k = 'missing'",
+                "SELECT v FROM tpk WHERE k = 'key7'",
+                "SELECT v FROM tpk WHERE k = 'missing'",
+                "SELECT v FROM nt WHERE n = 7 ORDER BY k",
+                "SELECT v FROM nt WHERE n = 99999",
+                "SELECT v FROM ut WHERE k = 'key7'",
+                "SELECT v FROM ut WHERE k = 'missing'",
+                "SELECT (SELECT v FROM p WHERE k = 'key7')",
+                "SELECT (SELECT v FROM p WHERE k = 'missing')",
+                "SELECT o.k, p.v FROM o JOIN p ON p.k = o.k ORDER BY o.k",
+                "SELECT o.k, p.v FROM o LEFT JOIN p ON p.k = o.k ORDER BY o.k",
+                "SELECT o.k, p.v FROM o CROSS JOIN p ON p.k = o.k ORDER BY o.k",
+            ],
+        );
+
+        // File 2: empty, ASCII, 2-byte, 3-byte, and 4-byte UTF-8 characters.
+        let mixed_dir = TempDir::new(&format!("lookup-{label}-mixed"));
+        let mixed_db = mixed_dir.file("mixed.db");
+        reference::exec(
+            &mixed_db,
+            &format!(
+                "PRAGMA encoding = '{encoding}';
+                 CREATE TABLE p(id INTEGER PRIMARY KEY, k TEXT, v TEXT);
+                 CREATE INDEX p_k ON p(k);
+                 CREATE TABLE u(k TEXT UNIQUE, v TEXT);
+                 CREATE TABLE tpk(k TEXT PRIMARY KEY, v TEXT);
+                 CREATE TABLE nt(n INTEGER, k TEXT, v TEXT);
+                 CREATE INDEX nt_nk ON nt(n, k);
+                 CREATE TABLE ut(k, v);
+                 CREATE INDEX ut_k ON ut(k);
+                 INSERT INTO p VALUES
+                   (1, '', 'empty'),
+                   (2, 'abc', 'ascii'),
+                   (3, 'café', 'two'),
+                   (4, '中文字', 'three'),
+                   (5, '😀🎉', 'four');
+                 INSERT INTO u SELECT k, v FROM p;
+                 INSERT INTO tpk SELECT k, v FROM p;
+                 INSERT INTO nt SELECT id, k, v FROM p;
+                 INSERT INTO nt VALUES (1, 'café', 'dup-one');
+                 INSERT INTO ut SELECT k, v FROM p;
+                 CREATE TABLE o(k TEXT);
+                 INSERT INTO o VALUES (''), ('café'), ('中文字'), ('😀🎉'), ('nope');"
+            ),
+        )
+        .unwrap();
+        let mut queries = Vec::new();
+        for key in ["", "abc", "café", "中文字", "😀🎉", "nope", "🚀"] {
+            queries.push(format!("SELECT v FROM p WHERE k = '{key}'"));
+            queries.push(format!("SELECT v FROM p WHERE +k = '{key}'"));
+            queries.push(format!("SELECT v FROM u WHERE k = '{key}'"));
+            queries.push(format!("SELECT v FROM tpk WHERE k = '{key}'"));
+            queries.push(format!("SELECT v FROM ut WHERE k = '{key}'"));
+            queries.push(format!("SELECT (SELECT v FROM p WHERE k = '{key}')"));
+        }
+        for n in [1, 2, 3, 4, 5, 99] {
+            queries.push(format!("SELECT v FROM nt WHERE n = {n} ORDER BY k, v"));
+        }
+        queries.push("SELECT o.k, p.v FROM o JOIN p ON p.k = o.k ORDER BY o.k".into());
+        queries.push("SELECT o.k, p.v FROM o LEFT JOIN p ON p.k = o.k ORDER BY o.k".into());
+        queries.push("SELECT o.k, p.v FROM o CROSS JOIN p ON p.k = o.k ORDER BY o.k".into());
+        let refs: Vec<&str> = queries.iter().map(String::as_str).collect();
+        same(&mixed_db, &refs);
+    }
+}
+
+#[test]
+fn utf16_rowid_lookup_still_reads_one_path() {
+    for (label, encoding) in [("utf16le", "UTF-16le"), ("utf16be", "UTF-16be")] {
+        let dir = TempDir::new(&format!("lookup-{label}-rowid-pages"));
+        let db_path = dir.file("rowid20k.db");
+        reference::exec(
+            &db_path,
+            &format!(
+                "PRAGMA encoding = '{encoding}';
+                 PRAGMA page_size = 4096;
+                 CREATE TABLE p(id INTEGER PRIMARY KEY, k TEXT, b BLOB);
+                 CREATE INDEX p_k ON p(k);
+                 WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20000)
+                   INSERT INTO p SELECT i, 'k' || i, zeroblob(200) FROM q;"
+            ),
+        )
+        .unwrap();
+        let mut db = Database::open(&db_path).unwrap();
+        let root_row = db
+            .query("SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 'p'")
+            .unwrap();
+        let root_page = match root_row.rows[0][0] {
+            rsqlite::Value::Integer(p) => p as u32,
+            ref other => panic!("unexpected rootpage: {other:?}"),
+        };
+        let tree_depth = table_tree_depth(&db_path, root_page);
+        let max_select = tree_depth + 1;
+
+        let mut cold = Database::open(&db_path).unwrap();
+        let before = cold.pages_read();
+        let res = cold.query("SELECT id FROM p WHERE id = 77").unwrap();
+        let count = cold.pages_read() - before;
+        assert_eq!(res.rows, vec![vec![rsqlite::Value::Integer(77)]]);
+        assert!(
+            count <= max_select,
+            "{label}: rowid lookup read {count} pages, expected <= {max_select}"
+        );
+
+        let fallback = cold.query("SELECT id FROM p WHERE k = 'k77'").unwrap();
+        assert_eq!(fallback.rows, vec![vec![rsqlite::Value::Integer(77)]]);
+    }
+}
