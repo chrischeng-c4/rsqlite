@@ -81,8 +81,13 @@ pub trait Storage {
     }
 
     /// Take the EXCLUSIVE lock before the storage changes: no other user
-    /// reads. When another user holds a lock, the result is [`Error::Busy`]
-    /// and the lock stays as it was.
+    /// reads. When another user holds a lock, the result is [`Error::Busy`].
+    /// From `RESERVED`, a busy call keeps `PENDING` when it acquired the
+    /// pending byte, so new readers wait until the transaction commits or
+    /// rolls back. When the pending byte itself is busy, the lock stays at
+    /// `RESERVED` and new readers can still start. From below `RESERVED`, or
+    /// when no lock was held yet (for example, a database file that did not
+    /// exist at the first change), the lock stays as it was.
     fn lock_exclusive(&mut self) -> Result<()> {
         Ok(())
     }
