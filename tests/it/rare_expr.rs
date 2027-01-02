@@ -250,6 +250,33 @@ fn known_differences_documented_in_readme_stay_as_described() {
     )
     .unwrap();
     assert_eq!(ref_out, vec![vec![reference::Val::Int(0)]]);
+
+    // 8. Folded min/max in ORDER BY does not pick the bare-column row in rsqlite.
+    let mut s_db = Database::open(dir.file("folded_mm.db")).unwrap();
+    s_db.query(
+        "CREATE TABLE s(a INTEGER, b INTEGER); INSERT INTO s VALUES (3, 30), (1, 10), (2, 20);",
+    )
+    .unwrap();
+    reference::exec(
+        &dir.file("folded_mm_ref.db"),
+        "CREATE TABLE s(a INTEGER, b INTEGER); INSERT INTO s VALUES (3, 30), (1, 10), (2, 20);",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT b, min(a) FROM s ORDER BY max(a) OR 1",
+        "SELECT b, min(a) FROM s ORDER BY (max(a) OR 1) + 1",
+    ] {
+        assert_eq!(
+            s_db.query(sql).unwrap().rows,
+            vec![vec![Value::Integer(10), Value::Integer(1)]],
+            "{sql}"
+        );
+        assert_eq!(
+            reference::query(&dir.file("folded_mm_ref.db"), sql).unwrap(),
+            vec![vec![reference::Val::Int(30), reference::Val::Int(1)]],
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -287,11 +314,12 @@ fn bool_constant_uses_rowid_and_index_lookup() {
     reference::exec(
         &db_path,
         "PRAGMA page_size = 4096;
-         CREATE TABLE k(id INTEGER PRIMARY KEY, done INTEGER, b INTEGER);
+         CREATE TABLE k(id INTEGER PRIMARY KEY, done INTEGER, b INTEGER, pad BLOB);
          CREATE INDEX k_db ON k(done, b);
          WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20000)
            INSERT INTO k SELECT i, CASE WHEN i IN (500, 1200, 1800) THEN 1 ELSE 0 END,
-                               CASE i WHEN 500 THEN 9 WHEN 1200 THEN 3 ELSE 5 END FROM q;",
+                               CASE i WHEN 500 THEN 9 WHEN 1200 THEN 3 ELSE 5 END,
+                               zeroblob(200) FROM q;",
     )
     .unwrap();
     let mut db = Database::open(&db_path).unwrap();
@@ -410,6 +438,7 @@ fn aliases_named_true_and_false_win_over_constants() {
         &db,
         &[
             "SELECT a AS \"true\" FROM s ORDER BY true",
+            "SELECT a AS \"true\" FROM s ORDER BY +true",
             "SELECT a AS \"true\", count(*) FROM s GROUP BY true ORDER BY a",
             "SELECT a AS \"true\" FROM s UNION SELECT 5 ORDER BY true",
             "SELECT a AS \"true\" FROM s WHERE true = 3",

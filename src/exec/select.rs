@@ -6,8 +6,8 @@ use super::aggregate::Accumulator;
 use super::compare::{compare_values, Conversion};
 use super::condition::{holds, Filter};
 use super::expr::{
-    bind_condition, bind_with, column_name, eval, has_column, resolve, AggregateSpec, Bound, Outer,
-    Row, RunInner, Test,
+    bind_condition, bind_with, bool_name, column_name, eval, has_column, resolve,
+    resolve_bool_column, AggregateSpec, Bound, Outer, Row, RunInner, Test,
 };
 use super::function;
 use super::lookup::{index_rows, lookup_rows, LookupPlan};
@@ -101,10 +101,40 @@ fn sort_key(
     let expr = match &term.expr {
         Expr::Plus(inner) => match &**inner {
             Expr::Column { table: None, name } if is_alias_only(name, tables) => &**inner,
+            Expr::Bool(value) if matches!(resolve_bool_column(*value, tables), Ok(None)) => {
+                &**inner
+            }
             _ => &term.expr,
         },
         other => other,
     };
+    let bare_alias = match expr {
+        Expr::Column { table: None, name } => Some(name.as_str()),
+        Expr::Bool(value) => Some(bool_name(*value)),
+        _ => None,
+    };
+    if let Some(name) = bare_alias {
+        // With `*` in the list, the index of an item is not the index of
+        // its result column, so count the columns before the item.
+        let mut index = 0;
+        for column in &select.columns {
+            match column {
+                ResultColumn::Expr {
+                    alias: Some(alias), ..
+                } if alias.eq_ignore_ascii_case(name) => {
+                    return Ok(SortKey::Output(index));
+                }
+                ResultColumn::Expr { .. } => index += 1,
+                ResultColumn::Star => {
+                    index += tables
+                        .iter()
+                        .map(|table| table.columns.len())
+                        .sum::<usize>();
+                }
+            }
+        }
+        return Ok(SortKey::Expr(bind_with(expr, tables, aggregates)?));
+    }
     match expr {
         // Only an integer whose digits fit in 32 bits is a position. A larger
         // integer is an ordinary constant.
@@ -116,28 +146,6 @@ fn sort_key(
                     ordinal(position + 1)
                 ))),
             }
-        }
-        Expr::Column { table: None, name } => {
-            // With `*` in the list, the index of an item is not the index of
-            // its result column, so count the columns before the item.
-            let mut index = 0;
-            for column in &select.columns {
-                match column {
-                    ResultColumn::Expr {
-                        alias: Some(alias), ..
-                    } if alias.eq_ignore_ascii_case(name) => {
-                        return Ok(SortKey::Output(index));
-                    }
-                    ResultColumn::Expr { .. } => index += 1,
-                    ResultColumn::Star => {
-                        index += tables
-                            .iter()
-                            .map(|table| table.columns.len())
-                            .sum::<usize>();
-                    }
-                }
-            }
-            Ok(SortKey::Expr(bind_with(expr, tables, aggregates)?))
         }
         expr => {
             let expanded = expand_aliases(expr, select, tables);
@@ -181,6 +189,11 @@ fn expand_aliases(expr: &Expr, select: &Select, tables: &[Table]) -> Expr {
     match expr {
         Expr::Column { table: None, name } if is_alias_only(name, tables) => {
             alias_expr(name, select)
+                .cloned()
+                .unwrap_or_else(|| expr.clone())
+        }
+        Expr::Bool(value) if matches!(resolve_bool_column(*value, tables), Ok(None)) => {
+            alias_expr(bool_name(*value), select)
                 .cloned()
                 .unwrap_or_else(|| expr.clone())
         }
@@ -537,9 +550,10 @@ fn safe_scalar_subquery(select: &Select, tables: &[Table], before: Option<(usize
 fn safe_inner_expr(expr: &Expr, tables: &[Table], before: Option<(usize, usize)>) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Outer { .. } => true,
-        Expr::Bool(value) => match resolve(&None, if *value { "true" } else { "false" }, tables) {
-            Ok(Bound::Column(col)) => before.is_none_or(|(before_cols, _)| col < before_cols),
-            _ => true,
+        Expr::Bool(value) => match resolve_bool_column(*value, tables) {
+            Ok(Some(Bound::Column(col))) => before.is_none_or(|(before_cols, _)| col < before_cols),
+            Ok(None) => true,
+            _ => false,
         },
         Expr::Column { table, name } => match resolve(table, name, tables) {
             Ok(Bound::Column(col)) => before.is_none_or(|(before_cols, _)| col < before_cols),
@@ -2490,16 +2504,27 @@ mod tests {
             &real_tables,
             before
         ));
+        let mut outer_bool = Table::view("a", &["true".into()], &[Some(Affinity::Integer)]);
+        outer_bool.root_page = 2;
+        let mut inner_bool = Table::view("t", &["true".into()], &[Some(Affinity::Integer)]);
+        inner_bool.root_page = 3;
         assert!(safe_scalar_subquery(
             &scalar(Expr::Bool(true)),
-            &[Table::view(
-                "a",
-                &["true".into()],
-                &[Some(Affinity::Integer)]
-            )],
+            std::slice::from_ref(&outer_bool),
             before
         ));
         assert!(!safe_scalar_subquery(
+            &scalar(Expr::Bool(true)),
+            &[real_tables[0].clone(), inner_bool.clone()],
+            before
+        ));
+        // Ambiguous `true` across two real tables is rejected; a view does not shadow `true`.
+        assert!(!safe_scalar_subquery(
+            &scalar(Expr::Bool(true)),
+            &[outer_bool, inner_bool],
+            before
+        ));
+        assert!(safe_scalar_subquery(
             &scalar(Expr::Bool(true)),
             &[
                 Table::view("a", &["x".into()], &[Some(Affinity::Integer)]),

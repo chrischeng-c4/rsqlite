@@ -11,10 +11,13 @@ that checks it.
   `INTEGER PRIMARY KEY` column alias, including `NULL`). They also use an
   index for `WHERE col = literal` (or such a term inside `AND`) with a non-NULL
   literal on the first column of an index, when the database uses UTF-8. A rowid
-  equality is preferred over an index equality. Tests:
+  equality is preferred over an index equality. Unquoted `TRUE` and `FALSE`
+  count as constant `1` and `0` when the table has no real column with that
+  name. Tests:
   `lookup::select_update_and_delete_read_one_path_on_20000_rows`,
   `lookup::trigger_bodies_match_the_reference`,
-  `exec::tests_lookup::a_trigger_body_uses_rowid_and_index_lookup`.
+  `exec::tests_lookup::a_trigger_body_uses_rowid_and_index_lookup`,
+  `rare_expr::bool_constant_uses_rowid_and_index_lookup`.
 - **Joins.** The inner side of an inner, cross, comma, or left join uses the
   same rowid seek or index lookup for an equality `col = expr` in `ON`, or in
   `WHERE` for inner, cross, and comma joins. `RIGHT JOIN` and `FULL JOIN` do

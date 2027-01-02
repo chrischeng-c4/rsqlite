@@ -11,7 +11,6 @@ use super::cast::cast;
 use super::compare::{and, compare, conversion, from_truth, or, truth, Conversion};
 use super::condition::holds;
 use super::function;
-use super::lookup::constant;
 use super::pattern::{escape_of, pattern_value, Escape};
 use super::select::QueryResult;
 use super::table::{Column, Table};
@@ -171,6 +170,72 @@ pub(crate) fn outer_column(
     Ok(None)
 }
 
+/// The name of an unquoted boolean word (`"true"` or `"false"`).
+pub(super) fn bool_name(value: bool) -> &'static str {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Resolve an unquoted `TRUE` / `FALSE` against real tables in `tables`.
+/// Views, CTEs, and subqueries in `FROM` do not shadow `TRUE`/`FALSE` in
+/// SQLite 3.54.1.
+pub(super) fn resolve_bool_column(value: bool, tables: &[Table]) -> Result<Option<Bound>> {
+    let name = bool_name(value);
+    let mut found = None;
+    for (source, table) in tables.iter().enumerate() {
+        if !table.has_rowid() {
+            continue;
+        }
+        if let Some(index) = table.column_index(name) {
+            if found.is_some() {
+                return Err(ambiguous(name));
+            }
+            found = Some(Bound::Column(offset_of(tables, source) + index));
+        }
+    }
+    Ok(found)
+}
+
+/// The value of an unquoted `TRUE` / `FALSE` in the nearest outer query that
+/// has a real table column with that name, or `None` when none has it.
+pub(super) fn outer_bool_column(value: bool, mut outer: Option<&Outer>) -> Result<Option<Expr>> {
+    while let Some(frame) = outer {
+        if let Some(bound) = resolve_bool_column(value, frame.tables)? {
+            frame.used.set(true);
+            let row = Row {
+                rowids: frame.rowids,
+                values: frame.values,
+                inner: None,
+            };
+            let val = eval(&bound, &row)?;
+            return Ok(Some(Expr::Outer {
+                value: val,
+                affinity: affinity(&bound, frame.tables),
+                name: column_name(&bound, frame.tables),
+            }));
+        }
+        outer = frame.parent;
+    }
+    Ok(None)
+}
+
+/// The value of a constant expression in `tables`: a literal (possibly under
+/// `+`), or an unquoted `TRUE`/`FALSE` when no real table in `tables` has a
+/// column with that name.
+pub(super) fn constant_value(expr: &Expr, tables: &[Table]) -> Result<Option<Value>> {
+    match expr {
+        Expr::Plus(inner) => constant_value(inner, tables),
+        Expr::Literal(value) => Ok(Some(value.clone())),
+        Expr::Bool(value) => Ok(resolve_bool_column(*value, tables)?
+            .is_none()
+            .then_some(Value::Integer(i64::from(*value)))),
+        _ => Ok(None),
+    }
+}
+
 /// Whether the name of a column binds in `tables`. A name that no table has
 /// gives `Ok(false)`; an ambiguous name gives its error.
 pub(crate) fn has_column(qualifier: &Option<String>, name: &str, tables: &[Table]) -> Result<bool> {
@@ -254,16 +319,8 @@ pub(crate) fn bind_with(
 ) -> Result<Bound> {
     match expr {
         Expr::Literal(value) => Ok(Bound::Literal(value.clone())),
-        Expr::Bool(value) => {
-            let name = if *value { "true" } else { "false" };
-            match resolve(&None, name, tables) {
-                Ok(bound) => Ok(bound),
-                Err(error) if is_no_such_column(&error) => {
-                    Ok(Bound::Literal(Value::Integer(i64::from(*value))))
-                }
-                Err(error) => Err(error),
-            }
-        }
+        Expr::Bool(value) => Ok(resolve_bool_column(*value, tables)?
+            .unwrap_or_else(|| Bound::Literal(Value::Integer(i64::from(*value))))),
         Expr::Outer {
             value,
             affinity,
@@ -313,11 +370,23 @@ pub(crate) fn bind_with(
             negated,
             value,
             truth,
-        } => bind_unary_with(value, tables, aggregates, |inner| Bound::IsTruth {
-            negated: *negated,
-            value: inner,
-            truth: *truth,
-        }),
+        } => {
+            if let Some(col) = resolve_bool_column(*truth, tables)? {
+                let op = if *negated {
+                    CompareOp::IsNot
+                } else {
+                    CompareOp::Is
+                };
+                let left = Box::new(bind_with(value, tables, aggregates)?);
+                let convert = conversion(affinity(&left, tables), affinity(&col, tables));
+                return Ok(Bound::Compare(op, convert, left, Box::new(col)));
+            }
+            bind_unary_with(value, tables, aggregates, |inner| Bound::IsTruth {
+                negated: *negated,
+                value: inner,
+                truth: *truth,
+            })
+        }
         Expr::InList {
             negated,
             value,
@@ -462,14 +531,16 @@ fn bind_pattern(
     aggregates: &mut Option<Vec<AggregateSpec>>,
 ) -> Result<Bound> {
     let (value, pattern) = bind_pair(value, pattern, tables, aggregates)?;
-    let escape = match escape.as_deref().map(constant) {
+    let escape = match escape.as_deref() {
         None => Escape::None,
-        Some(Some(literal)) => escape_of(literal)?,
-        Some(None) => {
-            return Err(Error::Unsupported(
-                "an ESCAPE that is not a constant".into(),
-            ))
-        }
+        Some(expr) => match constant_value(expr, tables)? {
+            Some(literal) => escape_of(&literal)?,
+            None => {
+                return Err(Error::Unsupported(
+                    "an ESCAPE that is not a constant".into(),
+                ))
+            }
+        },
     };
     Ok(Bound::Pattern {
         op,

@@ -773,10 +773,10 @@ These are the differences in the features that `rsqlite` has.
 - **`WHERE 1 OR count(*)` with `GROUP BY`.** `rsqlite` reports "misuse of
   aggregate function count()", whereas the reference version folds the
   condition and returns rows.
-- **`UPDATE OR IGNORE` and `UPDATE OR REPLACE` with an indexed range.** For a
-  range filter such as `WHERE e < 10` on an indexed column, `rsqlite` visits
-  matching rows in rowid order rather than index order, so a different row can
-  win a conflict. SQL does not define this order.
+- **`UPDATE OR IGNORE` with an indexed range.** For a range filter such as
+  `WHERE e < 10` on an indexed column, `rsqlite` visits matching rows in rowid
+  order rather than index order, so a different row can win a conflict. SQL
+  does not define this order.
 - **Column name in a `UNIQUE` conflict message.** When one row triggers two
   `UNIQUE` constraints with different `ON CONFLICT` actions (such as
   `IGNORE` on `ac.a` and `REPLACE` on `ac.b`), both programs refuse the row
@@ -793,6 +793,13 @@ These are the differences in the features that `rsqlite` has.
   the reference version returns `0` after narrowing `p` via `WHERE`, while
   `rsqlite` falls back to scanning `p` and reports "integer overflow" so an
   error or `RAISE` in a later `ON` is not skipped.
+- **Folded `min` or `max` in `ORDER BY`.** When `ORDER BY` wraps a `min` or
+  `max` call inside a folded `AND` or `OR` (such as
+  `SELECT b, min(a) FROM s ORDER BY max(a) OR 1` or
+  `SELECT b, min(a) FROM s ORDER BY (max(a) OR 1) + 1`), the reference version
+  still picks the bare column `b` from the extreme row (`30`), while `rsqlite`
+  discards the folded aggregate and reads another row (`10`). SQL does not
+  define which row a bare column reads here.
 
 ## Checked behaviour
 

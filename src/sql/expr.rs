@@ -876,6 +876,7 @@ impl Parser<'_> {
             Expr::Literal(value) => {
                 limit_integer(&value).ok_or_else(|| Error::Sql("datatype mismatch".into()))
             }
+            Expr::Bool(value) => Ok(i64::from(value)),
             _ => Err(unsupported(
                 "a LIMIT or OFFSET that is not an integer constant",
             )),

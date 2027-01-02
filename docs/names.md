@@ -69,16 +69,38 @@ Tests:
 The parser represents unquoted `TRUE` and `FALSE` as `Expr::Bool(bool)`, not as
 integer literals.
 
-- When a column named `true` or `false` exists in scope (including an outer
-  table column), the column wins over the constant. When two tables both have
-  a column named `true`, the name is ambiguous. Test:
-  `rare_expr::columns_named_true_and_false_win_over_constants`.
-- When no such column exists, `TRUE` evaluates to `1` and `FALSE` evaluates to
-  `0`. Because they are not integer literals, `ORDER BY TRUE`, `ORDER BY FALSE`,
-  `GROUP BY TRUE`, and `GROUP BY FALSE` treat them as constants rather than
-  result column positions. Test:
-  `rare_expr::true_and_false_in_order_by_and_group_by_match_the_reference`.
+The search order for unquoted `TRUE` or `FALSE` is:
+
+1. A column of a real table (`root_page != 0`) in scope, including an outer
+   real table. Views, CTEs, and subqueries in `FROM` do not shadow `TRUE` or
+   `FALSE`. When two real tables both have a column named `true`, the name is
+   ambiguous.
+2. An alias of the result list named `true` or `false` (in `WHERE`, `ON`,
+   `HAVING`, `GROUP BY`, `ORDER BY`, and compound `ORDER BY`).
+3. The constant `1` or `0`. Because `Expr::Bool` is not an integer literal,
+   `ORDER BY TRUE`, `ORDER BY FALSE`, `GROUP BY TRUE`, and `GROUP BY FALSE`
+   treat them as constants rather than result column positions.
+
+Tests:
+- Real table column wins over constant (including `IS [NOT] TRUE` and compound
+  `ORDER BY`): `rare_expr::columns_named_true_and_false_win_over_constants`,
+  `rare_expr::column_named_true_in_is_true_and_compound_order_by`.
+- Views, CTEs, and subqueries in `FROM` do not shadow `TRUE` or `FALSE`:
+  `rare_expr::derived_tables_do_not_shadow_true_and_false`.
+- Aliases named `true` or `false` win over constants in `WHERE`, `GROUP BY`,
+  `ORDER BY`, and compound `ORDER BY` (and do not shadow `IS TRUE`):
+  `rare_expr::aliases_named_true_and_false_win_over_constants`,
+  `rare_expr::column_named_true_in_is_true_and_compound_order_by`.
+- No column and no alias: `ORDER BY` and `GROUP BY` treat `TRUE` and `FALSE` as
+  constants: `rare_expr::true_and_false_in_order_by_and_group_by_match_the_reference`.
+- `LIMIT TRUE`/`FALSE`, `OFFSET TRUE`/`FALSE`, and `LIKE ... ESCAPE TRUE`/`FALSE`
+  accept `TRUE` and `FALSE` as constants (except `ESCAPE true` when a real
+  table column named `true` exists):
+  `rare_expr::limit_offset_and_escape_accept_true_and_false`.
+- `WHERE col = TRUE` and `WHERE col = FALSE` use rowid and index lookups when
+  the table has no real column of that name:
+  `rare_expr::bool_constant_uses_rowid_and_index_lookup`.
 - Quoted `[true]` and qualified `s.true` stay column names and do not fall back
-  to `1`. Test: `rare_expr::columns_named_true_and_false_win_over_constants`.
-- `DEFAULT true` and `DEFAULT false` store `1` and `0`. Test:
+  to `1`: `rare_expr::columns_named_true_and_false_win_over_constants`.
+- `DEFAULT true` and `DEFAULT false` store `1` and `0`:
   `rare_expr::columns_named_true_and_false_win_over_constants`.
