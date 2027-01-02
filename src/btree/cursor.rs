@@ -127,8 +127,9 @@ impl TableCursor {
     }
 
     /// The next row's payload only when its rowid equals `rowid`. If the
-    /// cursor is at another rowid or past the end, no payload or overflow
-    /// page is read and `Ok(None)` is returned.
+    /// cursor is at another rowid or past the end of the current leaf, no
+    /// payload, overflow page, or sibling page is read and `Ok(None)` is
+    /// returned.
     pub fn next_row_at(&mut self, pager: &mut Pager, rowid: i64) -> Result<Option<Vec<u8>>> {
         Ok(self.step(pager, Some(rowid))?.map(|(_, payload)| payload))
     }
@@ -151,6 +152,7 @@ impl TableCursor {
                         return Ok(None);
                     }
                     Some(cell) => return Ok(Some((cell.rowid, read_payload(pager, cell)?))),
+                    None if only_rowid.is_some() => return Ok(None),
                     None => None,
                 },
                 TablePage::Interior { cells, right_child } => match cells.get(index) {
@@ -454,5 +456,20 @@ mod tests {
         ]);
         let err = from_seek(&mut pager, 2, 0).unwrap_err();
         assert!(err.to_string().contains("a cycle of pages"), "{err}");
+    }
+
+    #[test]
+    fn next_row_at_stops_at_leaf_end_without_reading_sibling() {
+        // Parent keeps separator 19 after key 19 was deleted from leaf 3.
+        let mut pager = pager(vec![
+            encode(interior(&[(3, 19)], 4), 2),
+            encode(leaf(&[17, 18]), 3),
+            encode(leaf(&[20]), 4),
+        ]);
+        let before = pager.pages_read();
+        let mut cursor = TableCursor::new(2);
+        cursor.seek(&mut pager, 19).unwrap();
+        assert_eq!(cursor.next_row_at(&mut pager, 19).unwrap(), None);
+        assert_eq!(pager.pages_read() - before, 2);
     }
 }

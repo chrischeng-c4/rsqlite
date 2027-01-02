@@ -81,10 +81,6 @@ pub(super) fn index_rows(
         rowids.push(rowid);
     }
 
-    // A composite index orders rows with equal first-column keys by the later
-    // index columns, not by rowid. Sort rowids so callers keep rowid order.
-    rowids.sort_unstable();
-
     let mut rows = Vec::with_capacity(rowids.len());
     for rowid in rowids {
         let Some(row) = fetch_row(pager, table, rowid)? else {

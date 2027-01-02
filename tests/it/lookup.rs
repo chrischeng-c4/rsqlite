@@ -362,16 +362,31 @@ fn composite_index_select_and_trigger_keep_index_order() {
         CREATE INDEX i ON t(k, b);
         INSERT INTO t VALUES (1, 5, 9223372036854775807), (2, 5, 1), (3, 5, -1);
         CREATE TABLE s(x INTEGER);
-        CREATE TABLE log(first_id INTEGER, total INTEGER);
+        CREATE TABLE log(v INTEGER);
         CREATE TRIGGER s_ins AFTER INSERT ON s BEGIN
-          INSERT INTO log VALUES (
-            (SELECT id FROM t WHERE k = NEW.x LIMIT 1),
-            (SELECT sum(b) FROM t WHERE k = NEW.x)
-          );
+          INSERT INTO log SELECT id FROM t WHERE k = NEW.x LIMIT 1;
+          INSERT INTO log SELECT sum(b) FROM t WHERE k = NEW.x;
         END;";
     let twins = Twins::new("lookup-comp-select-trig", trig_setup);
     assert!(twins.step("INSERT INTO s VALUES (5)"));
     twins.compare(&["log"]);
+
+    // Trigger body UPDATE / DELETE on a composite index must also keep rowid order.
+    let trig_write_setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+        CREATE INDEX i ON t(k, b);
+        INSERT INTO t VALUES (1, 5, 20), (2, 5, 10);
+        CREATE TABLE s(x INTEGER);
+        CREATE TABLE log(id INTEGER);
+        CREATE TRIGGER t_del AFTER DELETE ON t BEGIN
+          INSERT INTO log VALUES (OLD.id);
+        END;
+        CREATE TRIGGER s_upd AFTER INSERT ON s BEGIN
+          UPDATE OR IGNORE t SET id = id + 1 WHERE k = NEW.x;
+          DELETE FROM t WHERE k = NEW.x;
+        END;";
+    let write_twins = Twins::new("lookup-comp-write-trig", trig_write_setup);
+    assert!(write_twins.step("INSERT INTO s VALUES (5)"));
+    write_twins.compare(&["t", "log"]);
 }
 
 #[test]

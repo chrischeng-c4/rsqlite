@@ -39,7 +39,10 @@ fn matching(
     if !filter.constant_holds()? {
         return Ok(Vec::new());
     }
-    if let Some(candidates) = index_rows(pager, table, where_clause.as_ref())? {
+    if let Some(mut candidates) = index_rows(pager, table, where_clause.as_ref())? {
+        // A composite index orders rows with equal first-column keys by later
+        // index columns. Sort by rowid so writes match full-scan order.
+        candidates.sort_unstable_by_key(|(rowid, _)| *rowid);
         let mut rows = Vec::new();
         for (rowid, values) in candidates {
             let row = Row {
