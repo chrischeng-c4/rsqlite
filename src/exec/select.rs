@@ -6,7 +6,8 @@ use super::aggregate::Accumulator;
 use super::compare::{compare_values, Conversion};
 use super::condition::{holds, Filter};
 use super::expr::{
-    bind_condition, bind_with, column_name, eval, AggregateSpec, Bound, Outer, Row, RunInner, Test,
+    bind_condition, bind_with, column_name, eval, resolve, AggregateSpec, Bound, Outer, Row,
+    RunInner, Test,
 };
 use super::lookup::{index_rows, lookup_rows, LookupPlan};
 use super::table::Table;
@@ -434,63 +435,91 @@ fn bound_terms_of<'a>(bound: &'a Bound, out: &mut Vec<&'a Bound>) {
     }
 }
 
-/// True when `bound` reads only sources strictly before `index` (or none),
-/// and contains no subquery or `RAISE` that could read later sources or borrow
-/// the pager during a lookup.
-fn reads_only_before(bound: &Bound, before_cols: usize, index: usize) -> bool {
+/// True when `bound` reads only sources strictly before `index` (or none)
+/// and can run before earlier `ON` / `WHERE` terms without raising a new error
+/// (for example from `abs(i64::MIN)` or `RAISE`).
+fn reads_only_before(bound: &Bound, tables: &[Table], before_cols: usize, index: usize) -> bool {
     match bound {
         Bound::Literal(_) | Bound::Outer(..) | Bound::Folded(..) => true,
         Bound::Column(col) => *col < before_cols,
         Bound::Rowid(src) => *src < index,
-        Bound::Aggregate(_) | Bound::Subquery(..) | Bound::Raise(..) => false,
+        Bound::Subquery(Test::Scalar(_), inner) => {
+            safe_scalar_subquery(inner, tables, before_cols, index)
+        }
         Bound::Not(inner)
         | Bound::Negate(inner)
         | Bound::BitNot(inner)
         | Bound::Plus(inner)
         | Bound::Cast(_, inner)
-        | Bound::IsTruth { value: inner, .. } => reads_only_before(inner, before_cols, index),
+        | Bound::IsTruth { value: inner, .. } => {
+            reads_only_before(inner, tables, before_cols, index)
+        }
         Bound::Compare(_, _, left, right)
         | Bound::And(left, right)
         | Bound::Or(left, right)
         | Bound::Binary(_, left, right) => {
-            reads_only_before(left, before_cols, index)
-                && reads_only_before(right, before_cols, index)
+            reads_only_before(left, tables, before_cols, index)
+                && reads_only_before(right, tables, before_cols, index)
         }
-        Bound::Pattern { value, pattern, .. } => {
-            reads_only_before(value, before_cols, index)
-                && reads_only_before(pattern, before_cols, index)
+        Bound::Aggregate(_)
+        | Bound::Subquery(..)
+        | Bound::Raise(..)
+        | Bound::Pattern { .. }
+        | Bound::Between { .. }
+        | Bound::InList(..)
+        | Bound::Case { .. }
+        | Bound::Function(..) => false,
+    }
+}
+
+/// True when a scalar subquery with no `FROM`, `WITH`, `WHERE`, `GROUP BY`,
+/// `HAVING`, `ORDER BY`, `LIMIT`, or `OFFSET` reads only outer sources before
+/// `index` and contains only infallible expressions.
+fn safe_scalar_subquery(
+    select: &Select,
+    tables: &[Table],
+    before_cols: usize,
+    index: usize,
+) -> bool {
+    if select.from.is_some()
+        || select.with.is_some()
+        || select.where_clause.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset != 0
+    {
+        return false;
+    }
+    let [ResultColumn::Expr { expr, .. }] = select.columns.as_slice() else {
+        return false;
+    };
+    safe_inner_expr(expr, tables, before_cols, index)
+}
+
+fn safe_inner_expr(expr: &Expr, tables: &[Table], before_cols: usize, index: usize) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Outer { .. } => true,
+        Expr::Column { table, name } => match resolve(table, name, tables) {
+            Ok(Bound::Column(col)) => col < before_cols,
+            Ok(Bound::Rowid(src)) => src < index,
+            _ => false,
+        },
+        Expr::Not(inner)
+        | Expr::Negate(inner)
+        | Expr::BitNot(inner)
+        | Expr::Plus(inner)
+        | Expr::Cast { value: inner, .. }
+        | Expr::IsTruth { value: inner, .. } => safe_inner_expr(inner, tables, before_cols, index),
+        Expr::Compare(_, left, right)
+        | Expr::And(left, right)
+        | Expr::Or(left, right)
+        | Expr::Binary(_, left, right) => {
+            safe_inner_expr(left, tables, before_cols, index)
+                && safe_inner_expr(right, tables, before_cols, index)
         }
-        Bound::Between {
-            value, low, high, ..
-        } => {
-            reads_only_before(value, before_cols, index)
-                && reads_only_before(&low.1, before_cols, index)
-                && reads_only_before(&high.1, before_cols, index)
-        }
-        Bound::InList(_, _, value, items) => {
-            reads_only_before(value, before_cols, index)
-                && items
-                    .iter()
-                    .all(|item| reads_only_before(item, before_cols, index))
-        }
-        Bound::Case {
-            base,
-            branches,
-            otherwise,
-        } => {
-            base.as_deref()
-                .is_none_or(|b| reads_only_before(b, before_cols, index))
-                && branches.iter().all(|(_, when, then)| {
-                    reads_only_before(when, before_cols, index)
-                        && reads_only_before(then, before_cols, index)
-                })
-                && otherwise
-                    .as_deref()
-                    .is_none_or(|o| reads_only_before(o, before_cols, index))
-        }
-        Bound::Function(_, args) => args
-            .iter()
-            .all(|arg| reads_only_before(arg, before_cols, index)),
+        _ => false,
     }
 }
 
@@ -511,12 +540,13 @@ fn probe_affinity(col_aff: Affinity, conv: Conversion) -> Option<Affinity> {
 /// The lookup plan that an equality term in `ON` (or `WHERE` for an inner or
 /// cross join) gives for source `index` of a join.
 fn choose_lookup<'a>(
-    table: &'a Table,
+    tables: &'a [Table],
     index: usize,
     columns: &[Range<usize>],
     link: &Link,
     filter: &Filter,
 ) -> Option<Lookup<'a>> {
+    let table = &tables[index];
     let range = &columns[index];
     let mut terms = Vec::new();
     if let Some(on) = &link.on {
@@ -541,7 +571,7 @@ fn choose_lookup<'a>(
             }
             _ => continue,
         };
-        if !reads_only_before(key, range.start, index) {
+        if !reads_only_before(key, tables, range.start, index) {
             continue;
         }
         match target_side.filter(|&pos| table.rowid_alias != Some(pos)) {
@@ -1304,7 +1334,7 @@ fn run_resolved(
             .map(|((index, table), rows)| match rows.take() {
                 Some(rows) => Ok(Source::Rows(rows)),
                 None if index >= 1 && !has_right => {
-                    match choose_lookup(table, index, &source_columns, &links[index], &filter) {
+                    match choose_lookup(tables, index, &source_columns, &links[index], &filter) {
                         Some(lookup) => Ok(Source::Lookup(lookup)),
                         None => Ok(Source::Rows(read_rows(pager, table)?)),
                     }
@@ -2265,6 +2295,10 @@ mod tests {
         let col0 = || Box::new(Bound::Column(0));
         let col1 = || Box::new(Bound::Column(1));
         let lit = || Box::new(Bound::Literal(Value::Integer(1)));
+        let tables = [
+            Table::view("a", &["x".into()], &[Some(Affinity::Integer)]),
+            Table::view("t", &["y".into()], &[Some(Affinity::Integer)]),
+        ];
         let ok = [
             *lit(),
             Bound::Outer(Value::Null, None, None),
@@ -2285,6 +2319,121 @@ mod tests {
             Bound::And(col0(), lit()),
             Bound::Or(col0(), lit()),
             Bound::Binary(BinaryOp::Add, col0(), lit()),
+        ];
+        for bound in ok {
+            assert!(reads_only_before(&bound, &tables, 1, 1), "{bound:?}");
+        }
+        let col_expr = |table: &str, name: &str| Expr::Column {
+            table: Some(table.into()),
+            name: name.into(),
+        };
+        let scalar = |expr: Expr| {
+            Box::new(Select {
+                columns: vec![ResultColumn::Expr {
+                    expr,
+                    alias: None,
+                    text: String::new(),
+                }],
+                ..Select::default()
+            })
+        };
+        let inner_ok = [
+            Expr::Literal(Value::Integer(1)),
+            Expr::Outer {
+                value: Value::Null,
+                affinity: None,
+                name: None,
+            },
+            col_expr("a", "x"),
+            Expr::Not(Box::new(col_expr("a", "x"))),
+            Expr::Negate(Box::new(col_expr("a", "x"))),
+            Expr::BitNot(Box::new(col_expr("a", "x"))),
+            Expr::Plus(Box::new(col_expr("a", "x"))),
+            Expr::Cast {
+                value: Box::new(col_expr("a", "x")),
+                affinity: Affinity::Integer,
+            },
+            Expr::IsTruth {
+                negated: false,
+                value: Box::new(col_expr("a", "x")),
+                truth: true,
+            },
+            Expr::Compare(
+                CompareOp::Eq,
+                Box::new(col_expr("a", "x")),
+                Box::new(Expr::Literal(Value::Integer(1))),
+            ),
+            Expr::And(
+                Box::new(col_expr("a", "x")),
+                Box::new(Expr::Literal(Value::Integer(1))),
+            ),
+            Expr::Or(
+                Box::new(col_expr("a", "x")),
+                Box::new(Expr::Literal(Value::Integer(1))),
+            ),
+            Expr::Binary(
+                BinaryOp::Add,
+                Box::new(col_expr("a", "x")),
+                Box::new(Expr::Literal(Value::Integer(1))),
+            ),
+        ];
+        for expr in inner_ok {
+            let bound = Bound::Subquery(Test::Scalar(Some(Affinity::Integer)), scalar(expr));
+            assert!(reads_only_before(&bound, &tables, 1, 1), "{bound:?}");
+        }
+        // Rowid of outer source inside scalar subquery is safe; inner source is not.
+        let mut real_tables = tables.clone();
+        real_tables[0].root_page = 2;
+        real_tables[1].root_page = 3;
+        assert!(safe_scalar_subquery(
+            &scalar(col_expr("a", "rowid")),
+            &real_tables,
+            1,
+            1
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(col_expr("t", "rowid")),
+            &real_tables,
+            1,
+            1
+        ));
+        assert!(!safe_scalar_subquery(&Select::default(), &tables, 1, 1));
+        assert!(!safe_scalar_subquery(
+            &Select {
+                limit: Some(1),
+                ..Select::default()
+            },
+            &tables,
+            1,
+            1
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(col_expr("t", "y")),
+            &tables,
+            1,
+            1
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(col_expr("nope", "y")),
+            &tables,
+            1,
+            1
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(Expr::Function {
+                name: "abs".into(),
+                args: vec![col_expr("a", "x")],
+            }),
+            &tables,
+            1,
+            1
+        ));
+        let bad = [
+            *col1(),
+            Bound::Rowid(1),
+            Bound::Aggregate(0),
+            Bound::Subquery(Test::Exists, Box::default()),
+            Bound::Raise(crate::sql::ConflictAction::Abort, None),
             Bound::Pattern {
                 op: PatternOp::Like,
                 negated: false,
@@ -2306,18 +2455,8 @@ mod tests {
             },
             Bound::Function("abs".into(), vec![*col0()]),
         ];
-        for bound in ok {
-            assert!(reads_only_before(&bound, 1, 1), "{bound:?}");
-        }
-        let bad = [
-            *col1(),
-            Bound::Rowid(1),
-            Bound::Aggregate(0),
-            Bound::Subquery(Test::Exists, Box::default()),
-            Bound::Raise(crate::sql::ConflictAction::Abort, None),
-        ];
         for bound in bad {
-            assert!(!reads_only_before(&bound, 1, 1), "{bound:?}");
+            assert!(!reads_only_before(&bound, &tables, 1, 1), "{bound:?}");
         }
     }
 }
