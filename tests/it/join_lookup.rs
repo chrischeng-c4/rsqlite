@@ -1,0 +1,301 @@
+//! Join inner-side rowid and index lookups: page counts and differential
+//! tests against SQLite 3.54.1 (issue #316 step 2).
+
+use crate::differential::same;
+use crate::reference::{self, TempDir};
+use crate::write::Twins;
+use rsqlite::Database;
+use std::path::Path;
+
+/// The depth (number of pages on a root-to-leaf path) of the table B-tree at
+/// `root_page` in the SQLite file `path`.
+fn table_tree_depth(path: &Path, root_page: u32) -> u64 {
+    let bytes = std::fs::read(path).unwrap();
+    let raw_page_size = u16::from_be_bytes([bytes[16], bytes[17]]);
+    let page_size = if raw_page_size == 1 {
+        65536usize
+    } else {
+        usize::from(raw_page_size)
+    };
+    let mut page = root_page;
+    let mut depth = 0u64;
+    loop {
+        depth += 1;
+        let offset = (page as usize - 1) * page_size;
+        let header_offset = if page == 1 { 100 } else { 0 };
+        match bytes[offset + header_offset] {
+            0x0d => return depth,
+            0x05 => {
+                page = u32::from_be_bytes([
+                    bytes[offset + header_offset + 8],
+                    bytes[offset + header_offset + 9],
+                    bytes[offset + header_offset + 10],
+                    bytes[offset + header_offset + 11],
+                ]);
+            }
+            other => panic!("unexpected page type {other:#x} on page {page}"),
+        }
+    }
+}
+
+/// The number of page reads of one query on a freshly opened database.
+fn cold_reads(db_path: &Path, sql: &str) -> u64 {
+    let mut db = Database::open(db_path).unwrap();
+    let before = db.pages_read();
+    db.query(sql).unwrap();
+    db.pages_read() - before
+}
+
+/// The root page number of table `name`.
+fn root_page(db_path: &Path, name: &str) -> u32 {
+    let mut db = Database::open(db_path).unwrap();
+    let row = db
+        .query(&format!(
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = '{name}'"
+        ))
+        .unwrap();
+    match row.rows[0][0] {
+        rsqlite::Value::Integer(p) => p as u32,
+        ref other => panic!("unexpected rootpage: {other:?}"),
+    }
+}
+
+#[test]
+fn join_inner_rowid_lookup_reads_at_most_tree_depth() {
+    let dir = TempDir::new("join-lookup-pages");
+    let db_path = dir.file("join20k.db");
+    reference::exec(
+        &db_path,
+        "PRAGMA page_size = 4096;
+         CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER, b BLOB);
+         CREATE INDEX p_k ON p(k);
+         WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20001)
+           INSERT INTO p SELECT i, i, zeroblob(200) FROM q WHERE i != 77;
+         UPDATE p SET b = zeroblob(1048576) WHERE id = 78;
+         CREATE TABLE o(x);
+         INSERT INTO o VALUES (100);",
+    )
+    .unwrap();
+    let p_depth = table_tree_depth(&db_path, root_page(&db_path, "p"));
+    let outer_and_schema = cold_reads(&db_path, "SELECT count(*) FROM o");
+    let max_reads = outer_and_schema + p_depth;
+
+    for sql in [
+        "SELECT p.id FROM o JOIN p ON p.id = o.x",
+        "SELECT p.id FROM o, p WHERE p.id = o.x",
+        "SELECT p.id FROM o CROSS JOIN p ON p.id = o.x",
+        "SELECT p.id FROM o LEFT JOIN p ON p.id = o.x",
+        "SELECT p.id FROM o JOIN p ON o.x = p.rowid",
+        "SELECT p.id FROM o JOIN p ON p.k = o.x AND p.id = o.x",
+    ] {
+        let count = cold_reads(&db_path, sql);
+        assert!(
+            count <= max_reads,
+            "{sql}: read {count} pages, expected <= {max_reads} (outer+schema {outer_and_schema} + depth {p_depth})"
+        );
+    }
+
+    // Missing rowid 77 before row 78 (1 MiB blob): must not read overflow pages.
+    reference::exec(&db_path, "DELETE FROM o; INSERT INTO o VALUES (77);").unwrap();
+    let count = cold_reads(&db_path, "SELECT p.id FROM o JOIN p ON p.id = o.x");
+    assert!(
+        count <= max_reads,
+        "missing rowid 77 read {count} pages, expected <= {max_reads}"
+    );
+
+    // Non-integer / NULL keys: must read no inner table pages.
+    for val in ["NULL", "77.5", "'abc'", "x'3737'", "1e300"] {
+        reference::exec(
+            &db_path,
+            &format!("DELETE FROM o; INSERT INTO o VALUES ({val});"),
+        )
+        .unwrap();
+        let count = cold_reads(&db_path, "SELECT p.id FROM o LEFT JOIN p ON p.id = o.x");
+        assert!(
+            count <= outer_and_schema,
+            "key {val}: read {count} pages, expected <= {outer_and_schema}"
+        );
+    }
+
+    // Secondary index lookup on inner side reads far fewer pages than a full scan.
+    let scan = cold_reads(&db_path, "SELECT count(*) FROM p");
+    reference::exec(&db_path, "DELETE FROM o; INSERT INTO o VALUES (100);").unwrap();
+    let idx_reads = cold_reads(&db_path, "SELECT p.id FROM o JOIN p ON p.k = o.x");
+    assert!(
+        idx_reads <= outer_and_schema + p_depth * 2,
+        "index join read {idx_reads} pages (scan {scan}, depth {p_depth})"
+    );
+}
+
+#[test]
+fn join_missing_rowid_at_leaf_end_does_not_read_sibling() {
+    let dir = TempDir::new("join-lookup-leaf-end");
+    let db_path = dir.file("leaf.db");
+    {
+        let mut db = Database::open(&db_path).unwrap();
+        db.query(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY, b BLOB);
+             INSERT INTO p WITH RECURSIVE q(i) AS
+               (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20001)
+               SELECT i, zeroblob(200) FROM q;
+             DELETE FROM p WHERE id = 19;
+             CREATE TABLE o(x);
+             INSERT INTO o VALUES (19);",
+        )
+        .unwrap();
+    }
+    let p_depth = table_tree_depth(&db_path, root_page(&db_path, "p"));
+    let outer_and_schema = cold_reads(&db_path, "SELECT count(*) FROM o");
+    let max_reads = outer_and_schema + p_depth;
+    let count = cold_reads(&db_path, "SELECT p.id FROM o LEFT JOIN p ON p.id = o.x");
+    assert!(
+        count <= max_reads,
+        "missing rowid 19 at leaf end read {count} pages, expected <= {max_reads}"
+    );
+}
+
+#[test]
+fn join_kinds_types_aliases_and_affinities_match_the_reference() {
+    let dir = TempDir::new("join-lookup-diff");
+    let db = dir.file("diff.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER, txt TEXT, raw BLOB, label TEXT);
+         CREATE INDEX p_k ON p(k);
+         CREATE INDEX p_txt ON p(txt);
+         CREATE INDEX p_raw ON p(raw);
+         INSERT INTO p VALUES
+           (-9223372036854775808, -1, '-1', x'01', 'min'),
+           (0, 0, '0', x'30', 'zero'),
+           (7, 7, '07', '7', 'seven'),
+           (77, 77, '77', x'3737', 'seventy-seven'),
+           (9007199254740992, 2, '2', x'02', 'two53'),
+           (9007199254740993, 3, '3', x'03', 'two53plus1'),
+           (9223372036854775807, 4, '4', x'04', 'max');
+         CREATE TABLE o(id INTEGER PRIMARY KEY, ki INTEGER, kt TEXT, kv);
+         INSERT INTO o VALUES
+           (1, 77, '77', 77),
+           (2, 77, '77.0', 77.0),
+           (3, 7, '77.5', 77.5),
+           (4, 999, 'abc', 'abc'),
+           (5, NULL, NULL, NULL),
+           (6, 0, '-0.0', -0.0),
+           (7, 0, 'x', x'3737'),
+           (8, 0, 'big', 1e300),
+           (9, 0, 'max', 9223372036854775807),
+           (10, 0, 'over', 9223372036854775808.0),
+           (11, 0, 'min', -9223372036854775808),
+           (12, 0, 'two53', 9007199254740992.0),
+           (13, 0, 'two53p1', 9007199254740993),
+           (14, 0, 'seven', 7);
+         CREATE TABLE tr(rowid TEXT, label TEXT);
+         CREATE INDEX tr_r ON tr(rowid);
+         INSERT INTO tr VALUES ('77', 'text77'), ('1', 'text1');",
+    )
+    .unwrap();
+
+    same(
+        &db,
+        &[
+            // Inner, cross, comma, left, right, full joins with diverse key types.
+            "SELECT o.id, p.id, p.label FROM o JOIN p ON p.id = o.kv ORDER BY o.id",
+            "SELECT o.id, p.id, p.label FROM o JOIN p ON p.id = o.kt ORDER BY o.id",
+            "SELECT o.id, p.id, p.label FROM o CROSS JOIN p ON p.id = o.kv ORDER BY o.id",
+            "SELECT o.id, p.id, p.label FROM o, p WHERE p.id = o.kv ORDER BY o.id",
+            "SELECT o.id, p.id, p.label FROM o LEFT JOIN p ON p.id = o.kv ORDER BY o.id",
+            "SELECT o.id, p.id, p.label FROM o LEFT JOIN p ON p.id = o.kt ORDER BY o.id",
+            "SELECT o.id, p.id, p.label FROM o LEFT JOIN p ON p.k = o.kv ORDER BY o.id",
+            "SELECT o.id, p.id, p.label FROM o LEFT JOIN p ON p.k = o.kt ORDER BY o.id",
+            "SELECT o.id, p.id, p.label FROM o RIGHT JOIN p ON p.id = o.kv ORDER BY o.id, p.id",
+            "SELECT o.id, p.id, p.label FROM o FULL JOIN p ON p.id = o.kv ORDER BY o.id, p.id",
+            // WHERE on a LEFT JOIN must not filter out NULL-padded rows before padding.
+            "SELECT o.id, p.id FROM o LEFT JOIN p ON p.k = o.ki WHERE p.id IS NULL ORDER BY o.id",
+            "SELECT o.id, p.id FROM o LEFT JOIN p ON p.k = o.ki WHERE p.id = 77 ORDER BY o.id",
+            // Affinity mismatches and matches across indexed columns.
+            "SELECT o.id, p.label FROM o JOIN p ON p.txt = o.ki ORDER BY o.id, p.id",
+            "SELECT o.id, p.label FROM o JOIN p ON p.txt = o.kt ORDER BY o.id, p.id",
+            "SELECT o.id, p.label FROM o JOIN p ON p.txt = o.ki + 0 ORDER BY o.id, p.id",
+            "SELECT o.id, p.label FROM o JOIN p ON p.raw = o.ki ORDER BY o.id, p.id",
+            "SELECT o.id, p.label FROM o JOIN p ON p.raw = o.kv ORDER BY o.id, p.id",
+            "SELECT o.id, p.label FROM o JOIN p ON +p.k = o.kt ORDER BY o.id, p.id",
+            "SELECT o.id, p.label FROM o JOIN p ON p.k = +o.kt ORDER BY o.id, p.id",
+            // Self joins (same table name with different aliases).
+            "SELECT a.id, b.id FROM p a JOIN p b ON b.id = a.k ORDER BY a.id",
+            "SELECT a.id, b.id FROM p a LEFT JOIN p b ON b.id = a.k ORDER BY a.id",
+            "SELECT a.id, b.id FROM p a JOIN p b ON b.k = a.id ORDER BY a.id",
+            // Non-alias column literally named rowid on the inner side.
+            "SELECT o.id, tr.label FROM o JOIN tr ON tr.rowid = o.kt ORDER BY o.id",
+            "SELECT o.id, tr.label FROM o LEFT JOIN tr ON tr.rowid = o.ki ORDER BY o.id",
+            // 3-way joins (including LEFT followed by INNER, and ON referencing right table).
+            "SELECT a.id, b.id, c.id FROM o a JOIN p b ON b.id = a.ki JOIN p c ON c.id = b.k ORDER BY a.id",
+            "SELECT a.id, b.id, c.id FROM o a LEFT JOIN p b ON b.id = a.ki JOIN p c ON c.id = b.k ORDER BY a.id",
+            "SELECT a.id, b.id, c.id FROM o a JOIN p b ON b.id = c.k JOIN p c ON 1 WHERE c.id = a.ki ORDER BY a.id, b.id, c.id",
+        ],
+    );
+}
+
+#[test]
+fn composite_index_join_matches_index_order_of_reference() {
+    let setup = "CREATE TABLE a(x INTEGER);
+        CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+        CREATE INDEX i ON t(k, b);
+        INSERT INTO a VALUES (5), (6);
+        INSERT INTO t VALUES (1,5,30), (2,5,20), (3,6,9), (4,5,10), (5,6,1);";
+    let dir = TempDir::new("join-lookup-composite");
+    let db = dir.file("comp.db");
+    reference::exec(&db, setup).unwrap();
+    same(
+        &db,
+        &[
+            "SELECT a.x, t.id FROM a CROSS JOIN t ON t.k = a.x",
+            "SELECT a.x, t.id FROM a INNER JOIN t ON t.k = a.x",
+            "SELECT a.x, t.id FROM a LEFT JOIN t ON t.k = a.x",
+            "SELECT a.x, t.id FROM a, t WHERE t.k = a.x",
+            "SELECT a.x, t.id FROM a CROSS JOIN t ON t.k = a.x LIMIT 1",
+            "SELECT a.x, t.id FROM a INNER JOIN t ON t.k = a.x LIMIT 1",
+            "SELECT a.x, t.id FROM a LEFT JOIN t ON t.k = a.x LIMIT 1",
+        ],
+    );
+
+    // Trigger body and INSERT ... SELECT use the same index order.
+    let trig_setup = "CREATE TABLE a(x INTEGER);
+        CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+        CREATE INDEX i ON t(k, b);
+        INSERT INTO a VALUES (5), (6);
+        INSERT INTO t VALUES (1,5,30), (2,5,20), (3,6,9), (4,5,10), (5,6,1);
+        CREATE TABLE ins_log(x INTEGER, tid INTEGER);
+        CREATE TABLE trig_log(x INTEGER, tid INTEGER);
+        CREATE TABLE s(v INTEGER);
+        CREATE TRIGGER s_after AFTER INSERT ON s BEGIN
+          INSERT INTO trig_log SELECT a.x, t.id FROM a CROSS JOIN t ON t.k = a.x;
+        END;";
+    let twins = Twins::new("join-lookup-comp-trig-ins", trig_setup);
+    assert!(twins.step("INSERT INTO ins_log SELECT a.x, t.id FROM a INNER JOIN t ON t.k = a.x"));
+    assert!(twins.step("INSERT INTO s VALUES (1)"));
+    twins.compare(&["ins_log", "trig_log"]);
+}
+
+#[test]
+fn join_with_correlated_subqueries_matches_the_reference() {
+    let dir = TempDir::new("join-lookup-subq");
+    let db = dir.file("subq.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, x INTEGER);
+         CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+         CREATE INDEX t_k ON t(k);
+         CREATE TABLE q(v INTEGER);
+         INSERT INTO a VALUES (1, 2), (2, 3), (3, 99), (4, NULL);
+         INSERT INTO t VALUES (1, 2, 10), (2, 2, 20), (3, 3, 30);
+         INSERT INTO q VALUES (10), (10), (30);",
+    )
+    .unwrap();
+    same(
+        &db,
+        &[
+            "SELECT a.id, t.id, (SELECT count(*) FROM q WHERE q.v = t.b) FROM a JOIN t ON t.id = a.x AND EXISTS (SELECT 1 FROM q WHERE q.v = t.b) ORDER BY a.id, t.id",
+            "SELECT a.id, t.id, (SELECT count(*) FROM q WHERE q.v = t.b) FROM a LEFT JOIN t ON t.k = a.x AND (SELECT count(*) FROM q WHERE q.v = t.b) > 0 ORDER BY a.id, t.id",
+            "SELECT a.id, t.id FROM a JOIN t ON t.id = (SELECT a.x) ORDER BY a.id, t.id",
+        ],
+    );
+}
