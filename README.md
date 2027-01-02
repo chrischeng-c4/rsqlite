@@ -788,11 +788,6 @@ These are the differences in the features that `rsqlite` has.
 - **File cut inside its last page.** `rsqlite` returns an error when the last
   page of a database file is short, whereas the reference version reads the
   missing bytes as zeros.
-- **Error or `RAISE` in a later `LEFT JOIN`'s `ON`.** For a query such as
-  `SELECT count(*) FROM z CROSS JOIN p LEFT JOIN p AS q ON abs(z.x) > 0 WHERE p.id = z.x`,
-  the reference version returns `0` after narrowing `p` via `WHERE`, while
-  `rsqlite` falls back to scanning `p` and reports "integer overflow" so an
-  error or `RAISE` in a later `ON` is not skipped.
 
 ## Checked behaviour
 

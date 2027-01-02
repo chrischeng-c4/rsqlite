@@ -614,9 +614,9 @@ fn join_where_lookup_does_not_skip_later_on_error() {
         twins.compare(&["log"]);
     }
 
-    // For a later LEFT JOIN whose ON raises, SQLite 3.54.1 skips the ON after
-    // narrowing p via WHERE, but base rsqlite aborts; keep the conservative
-    // fallback to scan so the earlier rsqlite behavior does not change.
+    // Since join condition placement (#362), WHERE p.id = a.x runs on p before
+    // entering the later LEFT JOIN q, so q's ON is skipped for non-matching p
+    // rows — matching SQLite 3.54.1.
     let left_dir = TempDir::new("join-lookup-later-left-rowid");
     let left_db_path = left_dir.file("left.db");
     let mut left_db = Database::open(&left_db_path).unwrap();
@@ -634,12 +634,11 @@ fn join_where_lookup_does_not_skip_later_on_error() {
              END;",
         )
         .unwrap();
-    let err = left_db.query("INSERT INTO log VALUES (77)").unwrap_err();
-    assert!(
-        err.to_string().contains("bad key"),
-        "unexpected error: {err}"
+    left_db.query("INSERT INTO log VALUES (77)").unwrap();
+    assert_eq!(
+        left_db.query("SELECT * FROM log").unwrap().rows,
+        vec![vec![rsqlite::Value::Integer(77)]]
     );
-    assert!(left_db.query("SELECT * FROM log").unwrap().rows.is_empty());
 
     let dir = TempDir::new("join-lookup-later-on-overflow");
     let db = dir.file("ovf.db");
@@ -661,15 +660,9 @@ fn join_where_lookup_does_not_skip_later_on_error() {
     ] {
         crate::differential::same_error(&db, sql);
     }
-    let mut ovf_db = Database::open(&db).unwrap();
-    let err = ovf_db
-        .query(
-            "SELECT count(*) FROM a CROSS JOIN p LEFT JOIN p AS q ON abs(a.x) > 0 WHERE p.id = a.x",
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("integer overflow"),
-        "unexpected error: {err}"
+    same(
+        &db,
+        &["SELECT count(*) FROM a CROSS JOIN p LEFT JOIN p AS q ON abs(a.x) > 0 WHERE p.id = a.x"],
     );
 
     // A later ON term that is safe (including a safe scalar subquery) still
@@ -727,4 +720,180 @@ fn join_safe_scalar_subquery_before_key_keeps_index_order() {
         "INSERT INTO ins_log SELECT a.x, t.id FROM a CROSS JOIN t ON (SELECT a.x) > 0 AND t.k = a.x"
     ));
     twins.compare(&["ins_log"]);
+}
+
+#[test]
+fn outer_filter_skips_or_reads_inner_table_once_on_20000_rows() {
+    let dir = TempDir::new("join-place-pages-362");
+    let db_path = dir.file("p20k.db");
+    reference::exec(
+        &db_path,
+        "PRAGMA page_size = 4096;
+         CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER, b BLOB);
+         WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20000)
+           INSERT INTO p SELECT i, i, zeroblob(200) FROM q;
+         CREATE TABLE c(id INTEGER PRIMARY KEY, p INTEGER, s TEXT);
+         WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 200)
+           INSERT INTO c SELECT i, i, CASE WHEN i IN (5, 10) THEN 'open' ELSE 'closed' END FROM q;",
+    )
+    .unwrap();
+    let outer_and_schema = cold_reads(&db_path, "SELECT count(*) FROM c");
+    let p_full_scan = cold_reads(&db_path, "SELECT count(*) FROM p");
+    assert!(
+        p_full_scan > 50,
+        "expected p to span many pages, got {p_full_scan}"
+    );
+
+    // c.s = 'none' matches no outer row, so p's B-tree must not be read at all.
+    for sql in [
+        "SELECT count(*) FROM c CROSS JOIN p WHERE c.s = 'none'",
+        "SELECT count(*) FROM c CROSS JOIN p WHERE c.s = 'none' AND p.id = c.p",
+    ] {
+        let count = cold_reads(&db_path, sql);
+        assert!(
+            count <= outer_and_schema,
+            "{sql}: read {count} pages, expected <= {outer_and_schema} (p scan {p_full_scan})"
+        );
+    }
+
+    // c.id = 5 with no lookup on p reads p's B-tree exactly once.
+    let one_pass = cold_reads(
+        &db_path,
+        "SELECT count(*) FROM c CROSS JOIN p WHERE c.id = 5",
+    );
+    // Two matching outer rows (s = 'open') must also read p's B-tree only once.
+    let two_pass = cold_reads(
+        &db_path,
+        "SELECT count(*) FROM c CROSS JOIN p WHERE c.s = 'open'",
+    );
+    assert_eq!(
+        one_pass, two_pass,
+        "p should be read once regardless of outer match count"
+    );
+    assert!(
+        one_pass <= outer_and_schema + p_full_scan,
+        "c.id = 5 read {one_pass} pages, expected <= {} (outer {outer_and_schema} + p {p_full_scan})",
+        outer_and_schema + p_full_scan
+    );
+}
+
+#[test]
+fn join_condition_placement_rules_match_the_reference() {
+    let dir = TempDir::new("join-place-rules-362");
+    let db = dir.file("rules.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);
+         CREATE TABLE b(id INTEGER PRIMARY KEY, k INTEGER, x INTEGER, v INTEGER);
+         CREATE TABLE c(id INTEGER PRIMARY KEY, k INTEGER, x INTEGER);
+         INSERT INTO a VALUES (1, 1, 1), (2, 2, -9223372036854775808), (3, 3, 2);
+         INSERT INTO b VALUES (1, 1, 5, 5), (2, 1, NULL, 1);
+         INSERT INTO c VALUES (1, 1, 10), (2, 2, 20);",
+    )
+    .unwrap();
+    same(
+        &db,
+        &[
+            // Rule 1: inner/cross ON referencing an earlier table runs before the next table.
+            "SELECT a.id, b.id FROM a CROSS JOIN b ON b.k = a.k AND a.id = 1 ORDER BY a.id, b.id",
+            "SELECT a.id, b.id, c.id FROM a CROSS JOIN b CROSS JOIN c ON a.id = 1 AND b.k = a.k AND c.k = a.k ORDER BY a.id, b.id, c.id",
+            // Rule 3: LEFT JOIN ON stays at that table even when it reads only earlier tables.
+            "SELECT a.id, b.id FROM a LEFT JOIN b ON a.id = 1 ORDER BY a.id, b.id",
+            "SELECT a.id, b.id FROM a LEFT JOIN b ON a.id = 99 ORDER BY a.id, b.id",
+            // Rule 4: post-LEFT-JOIN conditions run after NULL padding (example of issue #362).
+            "SELECT a.id, b.x FROM a LEFT JOIN b ON b.k = a.k JOIN c ON b.x IS NULL ORDER BY a.id, c.id",
+            "SELECT a.id, b.x FROM a LEFT JOIN b ON b.k = a.k CROSS JOIN c ON b.x IS NULL ORDER BY a.id, c.id",
+            "SELECT a.id, b.x FROM a LEFT JOIN b ON b.k = a.k WHERE b.x IS NULL ORDER BY a.id",
+            "SELECT a.id, b.x, c.id FROM a LEFT JOIN b ON b.k = a.k LEFT JOIN c ON c.k = a.k WHERE b.x IS NULL ORDER BY a.id, c.id",
+            // Rule 4 with two LEFT JOINs.
+            "SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.k = a.k LEFT JOIN c ON b.x IS NULL AND c.k = a.k ORDER BY a.id, b.id, c.id",
+            // Rule 4: b has both a matching non-NULL row (1,5) and a matching NULL row (1,NULL).
+            "SELECT a.id, b.id, b.x FROM a LEFT JOIN b ON b.k = a.k CROSS JOIN c ON b.x IS NULL ORDER BY a.id, b.id, c.id",
+            // Rule 5: constant term runs once before the rows.
+            "SELECT a.id FROM a CROSS JOIN b WHERE 0 AND abs(a.v) >= 0",
+            "SELECT a.id FROM a CROSS JOIN b WHERE 1 AND a.id = 1 ORDER BY a.id, b.id",
+        ],
+    );
+    // Rule 4 exact case with only (1, 5) in b (no NULL row for k=1): must give only (2, NULL).
+    let exact_dir = TempDir::new("join-place-rule4-exact");
+    let exact_db = exact_dir.file("exact.db");
+    reference::exec(
+        &exact_db,
+        "CREATE TABLE a(k INTEGER);
+         CREATE TABLE b(k INTEGER, x INTEGER);
+         CREATE TABLE c(y INTEGER);
+         INSERT INTO a VALUES (1), (2);
+         INSERT INTO b VALUES (1, 5);
+         INSERT INTO c VALUES (1);",
+    )
+    .unwrap();
+    same(
+        &exact_db,
+        &[
+            "SELECT a.k, b.x FROM a LEFT JOIN b ON b.k = a.k JOIN c ON b.x IS NULL",
+            "SELECT a.k, b.x FROM a LEFT JOIN b ON b.k = a.k CROSS JOIN c ON b.x IS NULL",
+            "SELECT a.k, b.x FROM a LEFT JOIN b ON b.k = a.k WHERE b.x IS NULL",
+        ],
+    );
+}
+
+#[test]
+fn unindexed_or_unsafe_key_equality_runs_before_other_table_terms() {
+    for (name, pragma) in [
+        ("utf8", ""),
+        ("utf16le", "PRAGMA encoding = 'UTF-16le';"),
+        ("utf16be", "PRAGMA encoding = 'UTF-16be';"),
+    ] {
+        let dir = TempDir::new(&format!("join-place-key-first-{name}"));
+        let db = dir.file("kf.db");
+        reference::exec(
+            &db,
+            &format!(
+                "{pragma}
+                 CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER);
+                 CREATE TABLE b(id INTEGER PRIMARY KEY, x INTEGER, v INTEGER);
+                 CREATE INDEX bx ON b(x);
+                 INSERT INTO a VALUES (1, 1), (2, 7);
+                 INSERT INTO b VALUES (1, 1, 5), (2, 2, -9223372036854775808);"
+            ),
+        )
+        .unwrap();
+        same(
+            &db,
+            &[
+                "SELECT a.id, b.id FROM a CROSS JOIN b ON abs(a.v) >= 0 AND b.id = a.v WHERE abs(b.v) >= 0",
+                "SELECT a.id, b.id FROM a CROSS JOIN b ON b.x = a.v WHERE abs(b.v) >= 0",
+                "SELECT a.id, b.id FROM a CROSS JOIN b WHERE abs(b.v) >= 0 AND b.id = a.v",
+            ],
+        );
+    }
+}
+
+#[test]
+fn outer_term_raise_stops_same_writes_as_reference() {
+    for (label, inner_row) in [
+        ("hit", "INSERT INTO b VALUES (1, 10);"),
+        ("miss", "INSERT INTO b VALUES (2, 20);"),
+    ] {
+        let setup = format!(
+            "CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER);
+             CREATE TABLE b(id INTEGER PRIMARY KEY, y INTEGER);
+             INSERT INTO a VALUES (1, 1);
+             {inner_row}
+             CREATE TABLE log(w INTEGER);
+             CREATE TRIGGER t_where BEFORE INSERT ON log BEGIN
+               SELECT 1 FROM a CROSS JOIN b ON b.id = a.v
+                 WHERE (a.v < 0 OR RAISE(ABORT, 'outer where'));
+             END;
+             CREATE TABLE log2(w INTEGER);
+             CREATE TRIGGER t_on BEFORE INSERT ON log2 BEGIN
+               SELECT 1 FROM a CROSS JOIN b ON b.id = a.v
+                 CROSS JOIN b AS c ON (a.v < 0 OR RAISE(ABORT, 'outer on'));
+             END;"
+        );
+        let twins = Twins::new(&format!("join-place-raise-{label}"), &setup);
+        assert!(!twins.step("INSERT INTO log VALUES (1)"), "{label} where");
+        assert!(!twins.step("INSERT INTO log2 VALUES (1)"), "{label} on");
+        twins.compare(&["log", "log2"]);
+    }
 }

@@ -31,6 +31,7 @@ mod instead;
 mod join;
 mod join_lookup;
 mod join_outer;
+mod join_placement;
 #[cfg(unix)]
 mod link;
 mod locks;

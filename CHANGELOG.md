@@ -28,6 +28,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Joins without `RIGHT JOIN` or `FULL JOIN` now run each `WHERE` and inner or
+  cross join `ON` term at the earliest table where all of its columns are
+  known (and after NULL padding for terms reading the right side of a
+  `LEFT JOIN`), and load right-side tables without lookups lazily once on
+  first need. Safe un-looked-up rowid or index equalities run ahead of the
+  other terms of the table so non-matching rows are skipped as in SQLite
+  3.54.1. This also fixes the known difference for a later `LEFT JOIN`'s `ON`
+  error with a `WHERE` filter on an earlier table.
 - In WAL mode on unix, the last connection that closes copies the frames to the
   database file and removes the `-wal` and the `-shm` file. Before, the files
   stayed.

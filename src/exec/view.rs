@@ -96,7 +96,7 @@ fn named_for_reference(error: Error) -> Error {
 /// The `CREATE VIEW` statement of a view. It is a function of its own, so
 /// the stack of the parser is not under the run of the view.
 #[inline(never)]
-fn parse_view(entry: &SchemaEntry) -> Result<Box<CreateView>> {
+pub(super) fn parse_view(entry: &SchemaEntry) -> Result<Box<CreateView>> {
     let corrupt = || {
         Error::Corrupt(format!(
             "the view {} has no CREATE VIEW statement",

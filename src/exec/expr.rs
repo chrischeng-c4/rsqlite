@@ -151,6 +151,8 @@ pub(crate) fn outer_column(
         match resolve(qualifier, name, frame.tables) {
             Ok(bound) => {
                 frame.used.set(true);
+                #[cfg(test)]
+                super::outer::record_actual(frame, &bound);
                 let row = Row {
                     rowids: frame.rowids,
                     values: frame.values,
@@ -213,6 +215,8 @@ pub(super) fn outer_bool_column(value: bool, mut outer: Option<&Outer>) -> Resul
     while let Some(frame) = outer {
         if let Some(bound) = resolve_bool_column(value, frame.tables)? {
             frame.used.set(true);
+            #[cfg(test)]
+            super::outer::record_actual(frame, &bound);
             let row = Row {
                 rowids: frame.rowids,
                 values: frame.values,
