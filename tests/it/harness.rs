@@ -162,6 +162,57 @@ fn bad_output_is_an_error() {
     assert_eq!(format!("{}", Val::Int(1)), "Int(1)");
 }
 
+#[cfg(unix)]
+#[test]
+fn sqlite3_open_waits_for_one_command() {
+    let dir = TempDir::new("open-waits");
+    let marker = dir.file("answered");
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(
+            "while IFS= read -r line; do \
+               case \"$line\" in \
+                 .quit) exit 0 ;; \
+                 \".print '-- sqlite3 done --'\") \
+                   printf 'ready\\n' > \"$1\"; \
+                   printf '%s\\n' '-- sqlite3 done --' ;; \
+               esac; \
+             done",
+        )
+        .arg("sh")
+        .arg(&marker);
+    let sqlite = reference::Sqlite3::open_command(command);
+    let answered = marker.exists();
+    drop(sqlite);
+    assert!(answered, "Sqlite3::open returned before the first command");
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite3_open_fails_when_program_exits_before_answering() {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg("IFS= read -r _; IFS= read -r _; exit 1");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = reference::Sqlite3::open_command(command);
+        }));
+        let _ = done_tx.send(result);
+    });
+    let result = done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("Sqlite3::open hung after the program exited");
+    handle.join().unwrap();
+    let message = result
+        .unwrap_err()
+        .downcast::<String>()
+        .expect("panic message is a string");
+    assert!(message.contains("sqlite3 stopped"), "{message}");
+}
+
 #[test]
 fn a_temp_dir_is_removed_on_drop() {
     let path = {
