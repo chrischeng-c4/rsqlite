@@ -3,6 +3,7 @@
 
 mod aggregate;
 mod aggregate_distinct;
+mod alias;
 mod alter;
 mod alter_local;
 mod arith;
