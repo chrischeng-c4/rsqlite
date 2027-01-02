@@ -1103,19 +1103,16 @@ fn for_each_combination<'a>(
         run_read,
     };
     combined.combine(0, keep)?;
-    for (index, link) in links.iter().enumerate() {
-        if !link.keep_right {
-            continue;
-        }
-        if let Source::Rows(rows) = &sources[index] {
+    for (index, (link, source)) in links.iter().zip(sources).enumerate() {
+        if let (true, Source::Rows(rows)) = (link.keep_right, source) {
             for (position, row) in rows.iter().enumerate() {
                 if !combined.matched[index][position] {
                     combined.put(index, Some(row));
                     combined.combine(index + 1, keep)?;
                 }
             }
+            combined.put(index, None);
         }
-        combined.put(index, None);
     }
     Ok(())
 }

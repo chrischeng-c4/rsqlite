@@ -634,8 +634,8 @@ mod tests {
             .unwrap_or_default();
         let sub = select
             .columns
-            .first()
-            .and_then(|col| match col {
+            .iter()
+            .find_map(|col| match col {
                 ResultColumn::Expr {
                     expr: Expr::Subquery(s) | Expr::Exists(s),
                     ..
@@ -947,11 +947,16 @@ mod tests {
             probe_reads(setup, "SELECT (SELECT x FROM main.u WHERE x = a) FROM t"),
             BTreeSet::from([OuterRead::Column(0)])
         );
-        // Right/outer bool alias test helper coverage.
-        let res = probe_reads(setup, "SELECT (SELECT a FROM w WHERE true = 1) FROM t");
+        // Exercise empty-frame path in resolve_bool and non-SELECT/non-subquery skip in probe_reads.
+        finder.reads.clear();
+        finder.resolve_bool(true, &dummy, &[], false);
+        assert!(finder.reads.is_empty());
         assert_eq!(
-            res,
-            BTreeSet::from([OuterRead::Column(0), OuterRead::Column(2)])
+            probe_reads(
+                setup,
+                "CREATE TABLE _tmp_skip(z); SELECT 1, (SELECT x FROM u WHERE x = a) FROM t"
+            ),
+            BTreeSet::from([OuterRead::Column(0)])
         );
     }
 
