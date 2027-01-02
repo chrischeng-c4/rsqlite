@@ -872,15 +872,29 @@ impl Parser<'_> {
     /// An integer constant, for `LIMIT` and `OFFSET`. A bound parameter is
     /// a constant too, and its value is read the way the reference reads it.
     pub(super) fn integer(&mut self) -> Result<i64> {
-        match self.expr()? {
+        let expr = self.expr()?;
+        if let Some(i) = const_bool_integer(&expr) {
+            return Ok(i);
+        }
+        match expr {
             Expr::Literal(value) => {
                 limit_integer(&value).ok_or_else(|| Error::Sql("datatype mismatch".into()))
             }
-            Expr::Bool(value) => Ok(i64::from(value)),
             _ => Err(unsupported(
                 "a LIMIT or OFFSET that is not an integer constant",
             )),
         }
+    }
+}
+
+/// The integer of an unquoted `TRUE` or `FALSE` with any unary `-` or `~`
+/// signs (and brackets). Unary `+` is already stripped by `plus`.
+fn const_bool_integer(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Bool(value) => Some(i64::from(*value)),
+        Expr::Negate(inner) => Some(const_bool_integer(inner)?.wrapping_neg()),
+        Expr::BitNot(inner) => Some(!const_bool_integer(inner)?),
+        _ => None,
     }
 }
 

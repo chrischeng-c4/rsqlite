@@ -179,24 +179,32 @@ pub(super) fn bool_name(value: bool) -> &'static str {
     }
 }
 
+/// Find every unqualified column named `name` across `tables`, optionally
+/// restricted to real tables (`Table::has_rowid`). Without a qualifier, the
+/// excluded row of an upsert loses to the other tables.
+fn find_unqualified(name: &str, tables: &[Table], real_only: bool) -> Vec<(usize, usize)> {
+    let mut found: Vec<(usize, usize)> = tables
+        .iter()
+        .enumerate()
+        .filter(|(_, table)| !real_only || table.has_rowid())
+        .filter_map(|(source, table)| table.column_index(name).map(|index| (source, index)))
+        .collect();
+    if found.len() > 1 {
+        found.retain(|(source, _)| !tables[*source].excluded);
+    }
+    found
+}
+
 /// Resolve an unquoted `TRUE` / `FALSE` against real tables in `tables`.
 /// Views, CTEs, and subqueries in `FROM` do not shadow `TRUE`/`FALSE` in
 /// SQLite 3.54.1.
 pub(super) fn resolve_bool_column(value: bool, tables: &[Table]) -> Result<Option<Bound>> {
     let name = bool_name(value);
-    let mut found = None;
-    for (source, table) in tables.iter().enumerate() {
-        if !table.has_rowid() {
-            continue;
-        }
-        if let Some(index) = table.column_index(name) {
-            if found.is_some() {
-                return Err(ambiguous(name));
-            }
-            found = Some(Bound::Column(offset_of(tables, source) + index));
-        }
+    match find_unqualified(name, tables, true).as_slice() {
+        [(source, index)] => Ok(Some(Bound::Column(offset_of(tables, *source) + index))),
+        [] => Ok(None),
+        _ => Err(ambiguous(name)),
     }
-    Ok(found)
 }
 
 /// The value of an unquoted `TRUE` / `FALSE` in the nearest outer query that
@@ -715,19 +723,12 @@ pub(super) fn resolve(qualifier: &Option<String>, name: &str, tables: &[Table]) 
             None => Err(no_such_column(qualifier, name)),
         };
     }
-    let mut found: Vec<(usize, usize)> = tables
-        .iter()
-        .enumerate()
-        .filter_map(|(source, table)| table.column_index(name).map(|index| (source, index)))
-        .collect();
+    let found = find_unqualified(name, tables, false);
     // A view, a subquery and a common table have no rowid.
     let mut with_rowid: Vec<usize> = (0..tables.len())
         .filter(|&source| tables[source].has_rowid())
         .collect();
     // Without a qualifier, the excluded row of an upsert loses to the table.
-    if found.len() > 1 {
-        found.retain(|(source, _)| !tables[*source].excluded);
-    }
     if with_rowid.len() > 1 {
         with_rowid.retain(|source| !tables[*source].excluded);
     }

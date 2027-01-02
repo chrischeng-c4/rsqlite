@@ -43,9 +43,16 @@ Tests:
 - **Aggregate behind an alias.** Using an alias of an aggregate in `WHERE` or
   `ON` gives a `misuse of aggregate` error. In `ORDER BY`, an expression that
   wraps a folded aggregate (such as `ORDER BY (count(*) OR 1) + 1`) does not
-  turn the query into a one-row aggregate query. Tests:
+  turn the query into a one-row aggregate query. In an aggregate or `GROUP BY`
+  query, however, a folded `min` or `max` in `ORDER BY` (such as
+  `ORDER BY max(a) OR 1` or `ORDER BY (max(a) OR 1) + 1`) stays in the
+  accumulator list and still decides which row a bare column reads, as in
+  SQLite 3.54.1. A folded aggregate in a `SELECT` result column (such as
+  `SELECT count(*) AND 0 FROM t`) still makes the query an aggregate query.
+  Tests:
   `alias::aliases_in_where_on_and_order_by_expressions_match_the_reference`,
-  `rare_expr::order_by_folded_aggregate_inside_expression_keeps_all_rows`.
+  `rare_expr::order_by_folded_aggregate_inside_expression_keeps_all_rows`,
+  `truth::an_aggregate_next_to_a_fold_still_makes_the_aggregate_query`.
 - **Alias expansion places.** Aliases expand inside expressions in `WHERE`,
   `ON`, `HAVING`, `GROUP BY`, and `ORDER BY`, including the left operand of
   `[NOT] IN (SELECT ...)` and aggregate arguments and separators. Subquery
