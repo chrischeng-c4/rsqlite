@@ -239,3 +239,31 @@ fn known_differences_documented_in_readme_stay_as_described() {
     .unwrap();
     assert_eq!(ref_out, vec![vec![reference::Val::Int(0)]]);
 }
+
+#[test]
+fn name_resolution_edge_cases_match_docs() {
+    let dir = TempDir::new("rare-names-doc-317");
+    let db_path = dir.file("names.db");
+    reference::exec(
+        &db_path,
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, ref INTEGER);
+         INSERT INTO p VALUES (1, 2), (2, 3), (3, 1);
+         CREATE TABLE t(a INTEGER, b INTEGER);
+         INSERT INTO t VALUES (1, 10), (2, 20);",
+    )
+    .unwrap();
+    same(
+        &db_path,
+        &["SELECT ref AS rowid FROM p GROUP BY rowid ORDER BY id"],
+    );
+    crate::differential::same_error(&db_path, "SELECT a + 1 AS n, n FROM t");
+    crate::differential::same_error(&db_path, "SELECT a + 1 AS n FROM t WHERE t.n > 1");
+
+    // Outer result column alias inside a subquery is not supported.
+    let mut db = Database::open(&db_path).unwrap();
+    let err = db
+        .query("SELECT a AS n FROM t WHERE (SELECT n) > 1")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no such column: n"), "unexpected: {err}");
+}
