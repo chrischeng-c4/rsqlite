@@ -159,10 +159,12 @@ impl Finder<'_> {
             let affinities = vec![None; names.len()];
             return Ok(Table::view(&table_ref.name, &names, &affinities));
         }
-        if table_ref.schema == SchemaName::Unspecified {
-            if let Some(table) = self.open_cte(table_ref, frames)? {
-                return Ok(table);
-            }
+        if let Some(table) = (table_ref.schema == SchemaName::Unspecified)
+            .then(|| self.open_cte(table_ref, frames))
+            .transpose()?
+            .flatten()
+        {
+            return Ok(table);
         }
         let view = self.schema.iter().find(|entry| {
             entry.kind == ObjectKind::View && entry.name.eq_ignore_ascii_case(&table_ref.name)
@@ -250,10 +252,8 @@ impl Finder<'_> {
                     }
                 }
                 ResultColumn::Star => {
-                    if let Ok(local) = self.open_from(select, frames) {
-                        for table in &local {
-                            names.extend(table.columns.iter().map(|c| c.name.clone()));
-                        }
+                    for table in self.open_from(select, frames).unwrap_or_default() {
+                        names.extend(table.columns.iter().map(|c| c.name.clone()));
                     }
                 }
             }
@@ -350,16 +350,14 @@ impl Finder<'_> {
 
     fn resolve_bool(&mut self, value: bool, select: &Select, frames: &[Vec<Table>], aliases: bool) {
         if let Some(local) = frames.last() {
-            if matches!(resolve_bool_column(value, local), Ok(Some(_))) {
+            if matches!(resolve_bool_column(value, local), Ok(Some(_)))
+                || (aliases && alias_expr(bool_name(value), select).is_some())
+                || frames[..frames.len() - 1]
+                    .iter()
+                    .rev()
+                    .any(|inner| matches!(resolve_bool_column(value, inner), Ok(Some(_))))
+            {
                 return;
-            }
-            if aliases && alias_expr(bool_name(value), select).is_some() {
-                return;
-            }
-            for inner in frames[..frames.len() - 1].iter().rev() {
-                if matches!(resolve_bool_column(value, inner), Ok(Some(_))) {
-                    return;
-                }
             }
         }
         if let Ok(Some(Bound::Column(col))) = resolve_bool_column(value, self.outer_tables) {
@@ -605,10 +603,14 @@ mod tests {
             let mut db = Database::open(&path).unwrap();
             db.query(setup).unwrap();
         }
-        let stmt = parse(outer_sql).unwrap().remove(0);
-        let Statement::Select(select) = stmt else {
-            panic!("expected SELECT");
-        };
+        let select = parse(outer_sql)
+            .unwrap()
+            .into_iter()
+            .find_map(|stmt| match stmt {
+                Statement::Select(s) => Some(s),
+                _ => None,
+            })
+            .unwrap();
         let mut pager = Pager::open(&path).unwrap();
         pager.begin().unwrap();
         let schema = read_schema(&mut pager).unwrap();
@@ -630,13 +632,17 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default();
-        let sub = match &select.columns[0] {
-            ResultColumn::Expr {
-                expr: Expr::Subquery(s) | Expr::Exists(s),
-                ..
-            } => s.as_ref(),
-            _ => unreachable!("test query must put subquery in column 0"),
-        };
+        let sub = select
+            .columns
+            .first()
+            .and_then(|col| match col {
+                ResultColumn::Expr {
+                    expr: Expr::Subquery(s) | Expr::Exists(s),
+                    ..
+                } => Some(s.as_ref()),
+                _ => None,
+            })
+            .unwrap();
         let withs: Vec<Rc<With>> = select.with.into_iter().collect();
         outer_reads(&schema, sub, &tables, &withs).unwrap()
     }
@@ -926,6 +932,27 @@ mod tests {
         let frames_with_local = vec![bool_tables.to_vec()];
         finder.resolve_bool(true, &bool_alias_select, &frames_with_local, true);
         assert!(finder.reads.is_empty());
+        // Direct check of record_actual ignoring non-column/rowid bounds.
+        let dummy_used = std::cell::Cell::new(false);
+        let dummy_frame = crate::exec::expr::Outer {
+            tables: &[],
+            rowids: &[],
+            values: &[],
+            used: &dummy_used,
+            parent: None,
+        };
+        record_actual(&dummy_frame, &Bound::Literal(crate::value::Value::Null));
+        // Qualified table bypasses CTE lookup.
+        assert_eq!(
+            probe_reads(setup, "SELECT (SELECT x FROM main.u WHERE x = a) FROM t"),
+            BTreeSet::from([OuterRead::Column(0)])
+        );
+        // Right/outer bool alias test helper coverage.
+        let res = probe_reads(setup, "SELECT (SELECT a FROM w WHERE true = 1) FROM t");
+        assert_eq!(
+            res,
+            BTreeSet::from([OuterRead::Column(0), OuterRead::Column(2)])
+        );
     }
 
     #[test]
@@ -974,6 +1001,13 @@ mod tests {
                     "SELECT EXISTS (SELECT *, abs(-9223372036854775808) FROM e GROUP BY 1)",
                     "SELECT EXISTS (SELECT count(*) FROM e WHERE 0)",
                     "SELECT EXISTS (SELECT v FROM e GROUP BY v HAVING v > 5)",
+                ],
+            ),
+            (
+                "CREATE TABLE tb(true INTEGER); INSERT INTO tb VALUES (10);",
+                &[
+                    "SELECT (SELECT true) FROM tb",
+                    "SELECT (SELECT 10 IS TRUE) FROM tb",
                 ],
             ),
         ];

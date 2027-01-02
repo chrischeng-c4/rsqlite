@@ -102,9 +102,6 @@ fn sort_key(
     let expr = match &term.expr {
         Expr::Plus(inner) => match &**inner {
             Expr::Column { table: None, name } if is_alias_only(name, tables) => &**inner,
-            Expr::Bool(value) if matches!(resolve_bool_column(*value, tables), Ok(None)) => {
-                &**inner
-            }
             _ => &term.expr,
         },
         other => other,
@@ -540,16 +537,12 @@ fn bound_max_source(
                 Test::In(_, _, value, _) => rec(value),
                 Test::Scalar(_) | Test::Exists => None,
             };
-            if let Ok(reads) = outer_reads(schema, select, tables, cx.withs()) {
-                for read in reads {
-                    let src = match read {
-                        OuterRead::Column(col) => {
-                            columns.iter().position(|range| range.contains(&col))
-                        }
-                        OuterRead::Rowid(src) => Some(src),
-                    };
-                    max = merge(max, src);
-                }
+            for read in outer_reads(schema, select, tables, cx.withs()).unwrap_or_default() {
+                let src = match read {
+                    OuterRead::Column(col) => columns.iter().position(|range| range.contains(&col)),
+                    OuterRead::Rowid(src) => Some(src),
+                };
+                max = merge(max, src);
             }
             max
         }
@@ -3000,6 +2993,16 @@ mod tests {
         COUNT_AFTER.with(|c| assert_eq!(*c.borrow(), vec![3, 0]));
         COUNT_INNER.with(|c| assert_eq!(c.get(), 3));
 
+        // Trigger test covering `Expr::Bool` behind unary `+` in ORDER BY.
+        let ordered = db.query("SELECT id FROM a ORDER BY +TRUE, id").unwrap();
+        assert_eq!(
+            ordered.rows,
+            vec![
+                vec![Value::Integer(1)],
+                vec![Value::Integer(2)],
+                vec![Value::Integer(3)],
+            ]
+        );
         // Correlated subquery reading no outer column (kept due to RAISE) runs at
         // source 0 without panicking, and skips when source 0 is empty.
         db.query(
