@@ -8,7 +8,7 @@ use super::select::Rows;
 use super::table::Table;
 use crate::btree::{IndexCursor, TableCursor};
 use crate::error::{Error, Result};
-use crate::format::decode_record;
+use crate::format::{decode_record, TextEncoding};
 use crate::sql::{Affinity, CompareOp, Expr};
 use crate::storage::Pager;
 use crate::value::Value;
@@ -75,7 +75,9 @@ pub(super) fn lookup_rows(
 /// The rows that a rowid seek or an index of `table` finds for an equality
 /// `column = literal` of `where_clause`, where `column` is the rowid (or its
 /// `INTEGER PRIMARY KEY` alias) or the first column of the index. `None` when
-/// no such equality exists, and the caller reads every row.
+/// no such equality exists, and the caller reads every row. In a database
+/// whose text encoding is not UTF-8, only rowid seeks are used because
+/// `IndexCursor` decodes and compares index keys as UTF-8.
 ///
 /// The other terms of `WHERE` stay in the filter of the query, which runs on
 /// each row returned here. So the rows returned must hold every row that can
@@ -92,6 +94,7 @@ pub(super) fn index_rows(
     terms_of(expr, &mut terms);
     // Prefer a rowid equality over an index equality: a rowid seek reads one
     // path of the table tree and at most one row.
+    let is_utf8 = pager.header().text_encoding == TextEncoding::Utf8;
     let mut found_index = None;
     for term in terms {
         let Some((target, literal)) = key_term(term, table) else {
@@ -102,7 +105,7 @@ pub(super) fn index_rows(
                 return Ok(Some(lookup_rows(pager, table, LookupPlan::Rowid, literal)?));
             }
             Target::Column(position)
-                if found_index.is_none() && !matches!(literal, Value::Null) =>
+                if is_utf8 && found_index.is_none() && !matches!(literal, Value::Null) =>
             {
                 if let Some(index) = table
                     .indexes
