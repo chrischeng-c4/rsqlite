@@ -60,6 +60,51 @@ fn root_page(db_path: &Path, name: &str) -> u32 {
     }
 }
 
+/// The depth (number of pages on a root-to-leaf path) of the index B-tree at
+/// `root_page` in the SQLite file `path`.
+fn index_tree_depth(path: &Path, root_page: u32) -> u64 {
+    let bytes = std::fs::read(path).unwrap();
+    let raw_page_size = u16::from_be_bytes([bytes[16], bytes[17]]);
+    let page_size = if raw_page_size == 1 {
+        65536usize
+    } else {
+        usize::from(raw_page_size)
+    };
+    let mut page = root_page;
+    let mut depth = 0u64;
+    loop {
+        depth += 1;
+        let offset = (page as usize - 1) * page_size;
+        let header_offset = if page == 1 { 100 } else { 0 };
+        match bytes[offset + header_offset] {
+            0x0a => return depth,
+            0x02 => {
+                page = u32::from_be_bytes([
+                    bytes[offset + header_offset + 8],
+                    bytes[offset + header_offset + 9],
+                    bytes[offset + header_offset + 10],
+                    bytes[offset + header_offset + 11],
+                ]);
+            }
+            other => panic!("unexpected index page type {other:#x} on page {page}"),
+        }
+    }
+}
+
+/// The root page number of index `name`.
+fn index_root_page(db_path: &Path, name: &str) -> u32 {
+    let mut db = Database::open(db_path).unwrap();
+    let row = db
+        .query(&format!(
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'index' AND name = '{name}'"
+        ))
+        .unwrap();
+    match row.rows[0][0] {
+        rsqlite::Value::Integer(p) => p as u32,
+        ref other => panic!("unexpected index rootpage: {other:?}"),
+    }
+}
+
 #[test]
 fn join_inner_rowid_lookup_reads_at_most_tree_depth() {
     let dir = TempDir::new("join-lookup-pages");
@@ -125,6 +170,56 @@ fn join_inner_rowid_lookup_reads_at_most_tree_depth() {
         idx_reads <= outer_and_schema + p_depth * 2,
         "index join read {idx_reads} pages (scan {scan}, depth {p_depth})"
     );
+
+    // Correlated scalar subquery as lookup key reads at most tree depth.
+    for sql in [
+        "SELECT p.id FROM o JOIN p ON p.id = (SELECT o.x)",
+        "SELECT p.id FROM o LEFT JOIN p ON p.id = (SELECT o.x)",
+    ] {
+        let count = cold_reads(&db_path, sql);
+        assert!(
+            count <= max_reads,
+            "{sql}: read {count} pages, expected <= {max_reads}"
+        );
+    }
+    reference::exec(&db_path, "DELETE FROM o; INSERT INTO o VALUES (77);").unwrap();
+    let count = cold_reads(&db_path, "SELECT p.id FROM o JOIN p ON p.id = (SELECT o.x)");
+    assert!(
+        count <= max_reads,
+        "missing rowid 77 via scalar subquery read {count} pages, expected <= {max_reads}"
+    );
+}
+
+#[test]
+fn join_composite_index_missing_key_reads_only_index_path() {
+    let dir = TempDir::new("join-lookup-comp-missing");
+    let db_path = dir.file("comp20k.db");
+    reference::exec(
+        &db_path,
+        "PRAGMA page_size = 4096;
+         CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER, b TEXT);
+         CREATE INDEX p_kb ON p(k, b);
+         WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20001)
+           INSERT INTO p SELECT i, i, printf('%020d', i) FROM q WHERE i != 77;
+         CREATE TABLE o(x INTEGER);
+         INSERT INTO o VALUES (77);",
+    )
+    .unwrap();
+    let idx_depth = index_tree_depth(&db_path, index_root_page(&db_path, "p_kb"));
+    let outer_and_schema = cold_reads(&db_path, "SELECT count(*) FROM o");
+    let max_reads = outer_and_schema + idx_depth;
+    for sql in [
+        "SELECT p.id FROM o JOIN p ON p.k = o.x",
+        "SELECT p.id FROM o LEFT JOIN p ON p.k = o.x",
+        "SELECT p.id FROM o JOIN p ON p.k = (SELECT o.x)",
+        "SELECT p.id FROM o LEFT JOIN p ON p.k = (SELECT o.x)",
+    ] {
+        let count = cold_reads(&db_path, sql);
+        assert!(
+            count <= max_reads,
+            "{sql}: read {count} pages, expected <= {max_reads} (outer+schema {outer_and_schema} + index depth {idx_depth})"
+        );
+    }
 }
 
 #[test]
@@ -299,5 +394,70 @@ fn join_with_correlated_subqueries_matches_the_reference() {
             "SELECT a.id, t.id, (SELECT count(*) FROM q WHERE q.v = t.b) FROM a LEFT JOIN t ON t.k = a.x AND (SELECT count(*) FROM q WHERE q.v = t.b) > 0 ORDER BY a.id, t.id",
             "SELECT a.id, t.id FROM a JOIN t ON t.id = (SELECT a.x) ORDER BY a.id, t.id",
         ],
+    );
+
+    // Correlated scalar subquery as lookup key must preserve composite index order.
+    let comp_setup = "CREATE TABLE a(x INTEGER);
+        CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+        CREATE INDEX i ON t(k, b);
+        INSERT INTO a VALUES (5), (6);
+        INSERT INTO t VALUES (1,5,30), (2,5,20), (3,6,9), (4,5,10), (5,6,1);
+        CREATE TABLE ins_log(x INTEGER, tid INTEGER);";
+    let comp_dir = TempDir::new("join-lookup-subq-comp");
+    let comp_db = comp_dir.file("comp.db");
+    reference::exec(&comp_db, comp_setup).unwrap();
+    same(
+        &comp_db,
+        &[
+            "SELECT a.x, t.id FROM a CROSS JOIN t ON t.k = (SELECT a.x) LIMIT 1",
+            "SELECT a.x, t.id FROM a CROSS JOIN t ON t.k = (SELECT a.x)",
+            "SELECT a.x, t.id FROM a INNER JOIN t ON t.k = (SELECT a.x) LIMIT 1",
+            "SELECT a.x, t.id FROM a LEFT JOIN t ON t.k = (SELECT a.x) LIMIT 1",
+            "SELECT a.x, t.id FROM a CROSS JOIN t ON t.k = (SELECT t.k) ORDER BY a.x, t.id",
+        ],
+    );
+    let twins = Twins::new("join-lookup-subq-ins", comp_setup);
+    assert!(twins
+        .step("INSERT INTO ins_log SELECT a.x, t.id FROM a CROSS JOIN t ON t.k = (SELECT a.x)"));
+    twins.compare(&["ins_log"]);
+}
+
+#[test]
+fn join_short_circuits_before_fallible_key_expression() {
+    let dir = TempDir::new("join-lookup-fallible-key");
+    let db = dir.file("fallible.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE a(x INTEGER);
+         CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER);
+         CREATE INDEX p_k ON p(k);
+         INSERT INTO a VALUES (-9223372036854775808), (2);
+         INSERT INTO p VALUES (2, 2);",
+    )
+    .unwrap();
+    same(
+        &db,
+        &[
+            "SELECT a.x, p.id FROM a JOIN p ON a.x > 0 AND p.id = abs(a.x) ORDER BY a.x",
+            "SELECT a.x, p.id FROM a, p WHERE a.x > 0 AND p.id = abs(a.x) ORDER BY a.x",
+            "SELECT a.x, p.id FROM a JOIN p ON a.x > 0 AND p.k = abs(a.x) ORDER BY a.x",
+            "SELECT a.x, p.id FROM a JOIN p ON a.x > 0 AND p.id = (SELECT abs(a.x)) ORDER BY a.x",
+        ],
+    );
+    // Keep pre-PR short-circuit behavior for LEFT JOIN too (no overflow).
+    let mut database = Database::open(&db).unwrap();
+    let rows = database
+        .query("SELECT a.x, p.id FROM a LEFT JOIN p ON a.x > 0 AND p.id = abs(a.x) ORDER BY a.x")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                rsqlite::Value::Integer(-9_223_372_036_854_775_808),
+                rsqlite::Value::Null
+            ],
+            vec![rsqlite::Value::Integer(2), rsqlite::Value::Integer(2)],
+        ]
     );
 }
