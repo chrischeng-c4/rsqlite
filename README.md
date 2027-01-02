@@ -462,10 +462,13 @@ for each line. The number is the issue that adds the feature.
   ([#351](https://github.com/chrischeng-c4/rsqlite/issues/351)),
   an aggregate of an outer query in a subquery, and an outer result column
   alias in a subquery (no open issue for the last two).
-- No issue yet: `SAVEPOINT`,
-  `ATTACH`, `EXPLAIN`, `NULLS FIRST`, `RETURNING` on a view, `CREATE TEMP TRIGGER` and a trigger on a temp table,
-  `CREATE VIRTUAL TABLE`, `NATURAL` joins,
-  `JOIN ... USING`, `VACUUM INTO` and `VACUUM` with a schema name.
+- `SAVEPOINT` ([#346](https://github.com/chrischeng-c4/rsqlite/issues/346)),
+  `NULLS FIRST` ([#347](https://github.com/chrischeng-c4/rsqlite/issues/347)),
+  `NATURAL` joins and `JOIN ... USING`
+  ([#349](https://github.com/chrischeng-c4/rsqlite/issues/349)).
+- No issue yet: `ATTACH`, `EXPLAIN`, `RETURNING` on a view,
+  `CREATE TEMP TRIGGER` and a trigger on a temp table, `CREATE VIRTUAL TABLE`,
+  `VACUUM INTO` and `VACUUM` with a schema name.
 
 A table that has a trigger that rsqlite cannot read
 (for example one with `CURRENT_TIMESTAMP` in its body), a descending `PRIMARY KEY`
