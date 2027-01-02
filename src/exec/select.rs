@@ -3,20 +3,24 @@
 //! then a grouping, a sort and a limit.
 
 use super::aggregate::Accumulator;
-use super::compare::compare_values;
+use super::compare::{compare_values, Conversion};
 use super::condition::{holds, Filter};
 use super::expr::{
-    bind_condition, bind_with, column_name, eval, AggregateSpec, Bound, Outer, Row, RunInner, Test,
+    bind_condition, bind_with, column_name, eval, resolve, AggregateSpec, Bound, Outer, Row,
+    RunInner, Test,
 };
-use super::lookup::index_rows;
+use super::function;
+use super::lookup::{index_rows, lookup_rows, LookupPlan};
 use super::table::Table;
 use super::view::view_rows;
 use super::with::{common_table, ColumnType, Context};
 use crate::btree::TableCursor;
 use crate::error::{Error, Result};
-use crate::format::decode_record;
+use crate::format::{decode_record, TextEncoding};
 use crate::schema::{read_schema, ObjectKind, SchemaEntry};
-use crate::sql::{AggregateFunc, Expr, JoinKind, OrderTerm, ResultColumn, Select, TableRef};
+use crate::sql::{
+    Affinity, AggregateFunc, CompareOp, Expr, JoinKind, OrderTerm, ResultColumn, Select, TableRef,
+};
 use crate::storage::Pager;
 use crate::value::Value;
 use std::cell::{Cell, RefCell};
@@ -405,11 +409,241 @@ impl Link {
     }
 }
 
+/// A source of a join: rows loaded once, or a lookup run for each outer row.
+enum Source<'a> {
+    Rows(Rows),
+    Lookup(Lookup<'a>),
+}
+
+/// A rowid or index lookup for an inner table of a join.
+struct Lookup<'a> {
+    table: &'a Table,
+    plan: LookupPlan,
+    key: Bound,
+}
+
+/// Fetches the rows of a `Lookup` source without holding a borrow on the pager.
+type RunLookup<'a> = &'a dyn Fn(&Table, LookupPlan, Value) -> Result<Rows>;
+
+/// Collect the terms of a top-level `AND` chain of a bound condition.
+fn bound_terms_of<'a>(bound: &'a Bound, out: &mut Vec<&'a Bound>) {
+    match bound {
+        Bound::And(left, right) => {
+            bound_terms_of(left, out);
+            bound_terms_of(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// True when `bound` cannot raise an error or run a side effect (such as
+/// `RAISE`, `abs(i64::MIN)`, `zeroblob`, or an unsafe subquery). When `before`
+/// is `Some((before_cols, index))`, every column and rowid read must also come
+/// strictly before source `index`.
+fn is_safe_bound(bound: &Bound, tables: &[Table], before: Option<(usize, usize)>) -> bool {
+    match bound {
+        Bound::Literal(_) | Bound::Outer(..) | Bound::Folded(..) => true,
+        Bound::Column(col) => before.is_none_or(|(before_cols, _)| *col < before_cols),
+        Bound::Rowid(src) => before.is_none_or(|(_, index)| *src < index),
+        Bound::Subquery(Test::Scalar(_), inner) => safe_scalar_subquery(inner, tables, before),
+        Bound::Not(inner)
+        | Bound::Negate(inner)
+        | Bound::BitNot(inner)
+        | Bound::Plus(inner)
+        | Bound::Cast(_, inner)
+        | Bound::IsTruth { value: inner, .. } => is_safe_bound(inner, tables, before),
+        Bound::Compare(_, _, left, right)
+        | Bound::And(left, right)
+        | Bound::Or(left, right)
+        | Bound::Binary(_, left, right) => {
+            is_safe_bound(left, tables, before) && is_safe_bound(right, tables, before)
+        }
+        Bound::Function(name, args) => {
+            function::is_infallible(name)
+                && args.iter().all(|arg| is_safe_bound(arg, tables, before))
+        }
+        Bound::Aggregate(_)
+        | Bound::Subquery(..)
+        | Bound::Raise(..)
+        | Bound::Pattern { .. }
+        | Bound::Between { .. }
+        | Bound::InList(..)
+        | Bound::Case { .. } => false,
+    }
+}
+
+/// True when a scalar subquery with no `FROM`, `WITH`, `WHERE`, `GROUP BY`,
+/// `HAVING`, or `ORDER BY` contains only infallible expressions and, when
+/// `before` is `Some((before_cols, index))`, reads only outer sources before
+/// `index`.
+fn safe_scalar_subquery(select: &Select, tables: &[Table], before: Option<(usize, usize)>) -> bool {
+    if select.from.is_some()
+        || select.with.is_some()
+        || select.where_clause.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+    {
+        return false;
+    }
+    let [ResultColumn::Expr { expr, .. }] = select.columns.as_slice() else {
+        return false;
+    };
+    safe_inner_expr(expr, tables, before)
+}
+
+fn safe_inner_expr(expr: &Expr, tables: &[Table], before: Option<(usize, usize)>) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Outer { .. } => true,
+        Expr::Column { table, name } => match resolve(table, name, tables) {
+            Ok(Bound::Column(col)) => before.is_none_or(|(before_cols, _)| col < before_cols),
+            Ok(Bound::Rowid(src)) => before.is_none_or(|(_, index)| src < index),
+            _ => false,
+        },
+        Expr::Not(inner)
+        | Expr::Negate(inner)
+        | Expr::BitNot(inner)
+        | Expr::Plus(inner)
+        | Expr::Cast { value: inner, .. }
+        | Expr::IsTruth { value: inner, .. } => safe_inner_expr(inner, tables, before),
+        Expr::Compare(_, left, right)
+        | Expr::And(left, right)
+        | Expr::Or(left, right)
+        | Expr::Binary(_, left, right) => {
+            safe_inner_expr(left, tables, before) && safe_inner_expr(right, tables, before)
+        }
+        Expr::Function { name, args } => {
+            function::is_infallible(&name.to_ascii_lowercase())
+                && args.iter().all(|arg| safe_inner_expr(arg, tables, before))
+        }
+        _ => false,
+    }
+}
+
+/// The probe affinity for `IndexCursor` when comparing a column of affinity
+/// `col_aff` with conversion `conv`. `None` when the index order cannot follow
+/// the comparison conversion.
+fn probe_affinity(col_aff: Affinity, conv: Conversion) -> Option<Affinity> {
+    match (col_aff, conv) {
+        (Affinity::Integer | Affinity::Real | Affinity::Numeric, Conversion::Numeric) => {
+            Some(col_aff)
+        }
+        (Affinity::Text, Conversion::Text) => Some(Affinity::Text),
+        (_, Conversion::None) => Some(Affinity::Blob),
+        _ => None,
+    }
+}
+
+/// The lookup plan that an equality term in `ON` (or `WHERE` for an inner or
+/// cross join) gives for source `index` of a join.
+fn choose_lookup<'a>(
+    tables: &'a [Table],
+    index: usize,
+    columns: &[Range<usize>],
+    links: &[Link],
+    filter: &Filter,
+    text_encoding: TextEncoding,
+) -> Option<Lookup<'a>> {
+    let table = &tables[index];
+    let range = &columns[index];
+    let before = Some((range.start, index));
+    let link = &links[index];
+    let mut found_index = None;
+    let mut scan = |cond: &Bound| -> Option<Option<Lookup<'a>>> {
+        let mut terms = Vec::new();
+        bound_terms_of(cond, &mut terms);
+        for term in terms {
+            let mut accepted = false;
+            if let Bound::Compare(CompareOp::Eq, conv, left, right) = term {
+                let candidate = match (left.as_ref(), right.as_ref()) {
+                    (Bound::Rowid(src), other) | (other, Bound::Rowid(src)) if *src == index => {
+                        Some((None, other))
+                    }
+                    (Bound::Column(col), other) | (other, Bound::Column(col))
+                        if range.contains(col) =>
+                    {
+                        Some((Some(*col - range.start), other))
+                    }
+                    _ => None,
+                };
+                if let Some((target_side, key)) = candidate {
+                    if is_safe_bound(key, tables, before) {
+                        accepted = true;
+                        match target_side.filter(|&pos| table.rowid_alias != Some(pos)) {
+                            None if *conv == Conversion::Numeric => {
+                                return Some(Some(Lookup {
+                                    table,
+                                    plan: LookupPlan::Rowid,
+                                    key: key.clone(),
+                                }));
+                            }
+                            Some(pos)
+                                if found_index.is_none() && text_encoding == TextEncoding::Utf8 =>
+                            {
+                                if let Some(idx) = table
+                                    .indexes
+                                    .iter()
+                                    .find(|idx| idx.columns.first() == Some(&pos))
+                                {
+                                    if let Some(affinity) =
+                                        probe_affinity(table.columns[pos].affinity, *conv)
+                                    {
+                                        found_index = Some(Lookup {
+                                            table,
+                                            plan: LookupPlan::Index {
+                                                root_page: idx.root_page,
+                                                affinity,
+                                            },
+                                            key: key.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // Do not skip an earlier term that can error or run RAISE before the
+            // chosen equality term runs.
+            if !accepted && !is_safe_bound(term, tables, None) {
+                return Some(found_index.take());
+            }
+        }
+        None
+    };
+    if let Some(on) = &link.on {
+        if let Some(result) = scan(on) {
+            return result;
+        }
+    }
+    // A WHERE lookup runs before any later join's ON clause, so refuse it if
+    // any later ON can error or run RAISE.
+    if !link.keep_left {
+        let later_on_safe = links[index + 1..].iter().all(|later| {
+            later
+                .on
+                .as_ref()
+                .is_none_or(|on| is_safe_bound(on, tables, None))
+        });
+        if later_on_safe {
+            if let Some(each_row) = &filter.each_row {
+                if let Some(result) = scan(each_row) {
+                    return result;
+                }
+            }
+        }
+    }
+    found_index
+}
+
 /// The combined row of the sources, filled one source at a time. The row
 /// has the full width at each depth: a source that has no row yet reads as
 /// NULL.
 struct Combined<'a> {
-    sources: &'a [Rows],
+    sources: &'a [Source<'a>],
+    /// Rows loaded for the current outer row of each `Source::Lookup`.
+    loaded: Vec<Rows>,
     links: &'a [Link],
     /// The columns of each source in the combined row.
     columns: Vec<Range<usize>>,
@@ -418,6 +652,7 @@ struct Combined<'a> {
     /// For each source of a right or full join: which of its rows matched.
     matched: Vec<Vec<bool>>,
     inner: Option<RunInner<'a>>,
+    run_lookup: RunLookup<'a>,
 }
 
 impl Combined<'_> {
@@ -427,6 +662,16 @@ impl Combined<'_> {
             values: &self.values,
             inner: self.inner,
         }
+    }
+
+    /// Populate `self.loaded[index]` when source `index` is a lookup.
+    fn load_source(&mut self, index: usize) -> Result<()> {
+        let Source::Lookup(lookup) = &self.sources[index] else {
+            return Ok(());
+        };
+        let key = eval(&lookup.key, &self.row())?;
+        self.loaded[index] = (self.run_lookup)(lookup.table, lookup.plan, key)?;
+        Ok(())
     }
 
     /// Put the row of source `index` in the combined row, or NULLs for `None`.
@@ -444,14 +689,6 @@ impl Combined<'_> {
         }
     }
 
-    /// Whether the row of source `index` passes the condition of its link.
-    fn matches(&self, index: usize) -> Result<bool> {
-        match &self.links[index].on {
-            None => Ok(true),
-            Some(on) => holds(on, &self.row()),
-        }
-    }
-
     /// Call `keep` for each row of the last source `index`, with the rows
     /// that the sources before it have now.
     fn last_source(
@@ -459,7 +696,10 @@ impl Combined<'_> {
         index: usize,
         keep: &mut dyn FnMut(&Row) -> Result<()>,
     ) -> Result<()> {
-        let rows = &self.sources[index];
+        let rows = match &self.sources[index] {
+            Source::Rows(rows) => rows.as_slice(),
+            Source::Lookup(_) => self.loaded[index].as_slice(),
+        };
         let link = &self.links[index];
         let columns = self.columns[index].clone();
         let mut matched = false;
@@ -513,14 +753,29 @@ impl Combined<'_> {
                 continue;
             }
             let slot = index - start;
-            let rows = &sources[index];
+            let columns = self.columns[index].clone();
+            let rows = match &sources[index] {
+                Source::Rows(rows) => rows.as_slice(),
+                Source::Lookup(_) => self.loaded[index].as_slice(),
+            };
             let link = &self.links[index];
             let mut found = false;
             while positions[slot] < rows.len() {
                 let position = positions[slot];
                 positions[slot] += 1;
-                self.put(index, Some(&rows[position]));
-                if self.matches(index)? {
+                let (rowid, values) = &rows[position];
+                self.rowids[index] = Some(*rowid);
+                self.values[columns.clone()].clone_from_slice(values);
+                let row = Row {
+                    rowids: &self.rowids,
+                    values: &self.values,
+                    inner: self.inner,
+                };
+                let ok = match &link.on {
+                    None => true,
+                    Some(on) => holds(on, &row)?,
+                };
+                if ok {
                     matched[slot] = true;
                     if link.keep_right {
                         self.matched[index][position] = true;
@@ -546,54 +801,59 @@ impl Combined<'_> {
                 index += 1;
                 positions[slot + 1] = 0;
                 matched[slot + 1] = false;
+                self.load_source(index)?;
             }
         }
     }
 }
 
 /// Call `keep` with each combination of one row of each source. The first
-/// source is the outer loop. `widths` has the number of columns of each
-/// source, and `links` has how each source joins (the first has no
-/// condition). With no source, `keep` is called once.
+/// source is the outer loop. `columns` has the column range of each source,
+/// and `links` has how each source joins (the first has no condition). With
+/// no source, `keep` is called once.
 ///
 /// After all combinations, each right or full join gives its rows that
 /// matched nothing, from left to right, as the reference does. The sources
 /// to the left are NULL, and the sources to the right join as usual.
-fn for_each_combination(
-    sources: &[Rows],
-    widths: &[usize],
-    links: &[Link],
-    inner: Option<RunInner>,
+fn for_each_combination<'a>(
+    sources: &'a [Source<'a>],
+    columns: Vec<Range<usize>>,
+    links: &'a [Link],
+    inner: Option<RunInner<'a>>,
+    run_lookup: RunLookup<'a>,
     keep: &mut dyn FnMut(&Row) -> Result<()>,
 ) -> Result<()> {
-    let mut end = 0;
-    let columns = widths
+    let end = columns.last().map_or(0, |range| range.end);
+    let matched = sources
         .iter()
-        .map(|width| {
-            let range = end..end + width;
-            end = range.end;
-            range
+        .map(|source| match source {
+            Source::Rows(rows) => vec![false; rows.len()],
+            Source::Lookup(_) => Vec::new(),
         })
         .collect();
-    let matched = sources.iter().map(|rows| vec![false; rows.len()]).collect();
+    let loaded = vec![Vec::new(); sources.len()];
     let mut combined = Combined {
         sources,
+        loaded,
         links,
         columns,
         rowids: vec![None; sources.len()],
         values: vec![Value::Null; end],
         matched,
         inner,
+        run_lookup,
     };
     combined.combine(0, keep)?;
     for (index, link) in links.iter().enumerate() {
         if !link.keep_right {
             continue;
         }
-        for (position, row) in sources[index].iter().enumerate() {
-            if !combined.matched[index][position] {
-                combined.put(index, Some(row));
-                combined.combine(index + 1, keep)?;
+        if let Source::Rows(rows) = &sources[index] {
+            for (position, row) in rows.iter().enumerate() {
+                if !combined.matched[index][position] {
+                    combined.put(index, Some(row));
+                    combined.combine(index + 1, keep)?;
+                }
             }
         }
         combined.put(index, None);
@@ -983,10 +1243,11 @@ fn run_resolved(
     // rows. They join the filter after the `WHERE`, in the order of the
     // joins, as in SQLite.
     let mut on_terms = Vec::new();
+    let mut has_right = false;
     if let Some(from) = &select.from {
         links.push(Link::inner(None));
         let right = |kind| matches!(kind, JoinKind::Right | JoinKind::Full);
-        let has_right = from.joins.iter().any(|join| right(join.kind));
+        has_right = from.joins.iter().any(|join| right(join.kind));
         for (index, join) in from.joins.iter().enumerate() {
             let Some(expr) = &join.on else {
                 links.push(Link {
@@ -1076,29 +1337,58 @@ fn run_resolved(
         return Err(Error::Sql(message.into()));
     }
 
+    let mut end = 0;
+    let source_columns: Vec<Range<usize>> = tables
+        .iter()
+        .map(|table| {
+            let range = end..end + table.columns.len();
+            end = range.end;
+            range
+        })
+        .collect();
     // The terms that read nothing of the rows run once, before the rows.
     let passes = filter.constant_holds()?;
+    let text_encoding = pager.header().text_encoding;
     // One table with no join: an equality on an indexed column reads only its rows.
-    let sources: Vec<Rows> = match tables {
+    // A join with no RIGHT or FULL join uses rowid or index lookups on inner tables.
+    let sources: Vec<Source<'_>> = match tables {
         [table] => match view_sources[0].take() {
-            Some(rows) => vec![rows],
+            Some(rows) => vec![Source::Rows(rows)],
             None => match index_rows(pager, table, select.where_clause.as_ref())? {
-                Some(rows) => vec![rows],
-                None => vec![read_rows(pager, table)?],
+                Some(rows) => vec![Source::Rows(rows)],
+                None => vec![Source::Rows(read_rows(pager, table)?)],
             },
         },
         _ => tables
             .iter()
+            .enumerate()
             .zip(view_sources.iter_mut())
-            .map(|(table, rows)| match rows.take() {
-                Some(rows) => Ok(rows),
-                None => read_rows(pager, table),
+            .map(|((index, table), rows)| match rows.take() {
+                Some(rows) => Ok(Source::Rows(rows)),
+                None if index >= 1 && !has_right => {
+                    match choose_lookup(
+                        tables,
+                        index,
+                        &source_columns,
+                        &links,
+                        &filter,
+                        text_encoding,
+                    ) {
+                        Some(lookup) => Ok(Source::Lookup(lookup)),
+                        None => Ok(Source::Rows(read_rows(pager, table)?)),
+                    }
+                }
+                None => Ok(Source::Rows(read_rows(pager, table)?)),
             })
             .collect::<Result<_>>()?,
     };
     // A correlated subquery runs for one row with the pager and the context.
     let width = tables.iter().map(|table| table.columns.len()).sum();
     let context = RefCell::new((pager, cx));
+    let run_lookup = |table: &Table, plan: LookupPlan, key: Value| {
+        let (pager, _) = &mut *context.borrow_mut();
+        lookup_rows(pager, table, plan, key)
+    };
     let run_inner = |inner: &Select, rowids: &[Option<i64>], values: &[Value]| {
         // A group with no row has no values: its columns read as NULL.
         let (nulls, no_rowids) = (vec![Value::Null; width], vec![None; tables.len()]);
@@ -1157,10 +1447,16 @@ fn run_resolved(
         kept.push((sort_values, output));
         Ok(())
     };
-    let widths: Vec<usize> = tables.iter().map(|table| table.columns.len()).collect();
     // A constant term that is false stops the join: its `ON` does not run.
     if passes {
-        for_each_combination(&sources, &widths, &links, inner, &mut keep)?;
+        for_each_combination(
+            &sources,
+            source_columns,
+            &links,
+            inner,
+            &run_lookup,
+            &mut keep,
+        )?;
     }
     if grouped {
         // Without `GROUP BY`, an aggregate query has one group even with no
@@ -2029,5 +2325,219 @@ mod tests {
             substitute(&call, &[Value::Integer(-5)], true),
             Bound::Function("abs".into(), vec![Bound::Literal(Value::Integer(-5))])
         );
+    }
+
+    #[test]
+    fn is_safe_bound_checks_every_bound_variant() {
+        use super::super::compare::Conversion;
+        use super::super::pattern::Escape;
+        let col0 = || Box::new(Bound::Column(0));
+        let col1 = || Box::new(Bound::Column(1));
+        let lit = || Box::new(Bound::Literal(Value::Integer(1)));
+        let tables = [
+            Table::view("a", &["x".into()], &[Some(Affinity::Integer)]),
+            Table::view("t", &["y".into()], &[Some(Affinity::Integer)]),
+        ];
+        let before = Some((1, 1));
+        let ok = [
+            *lit(),
+            Bound::Outer(Value::Null, None, None),
+            Bound::Folded(Value::Integer(0), col1()),
+            *col0(),
+            Bound::Rowid(0),
+            Bound::Not(col0()),
+            Bound::Negate(col0()),
+            Bound::BitNot(col0()),
+            Bound::Plus(col0()),
+            Bound::Cast(Affinity::Integer, col0()),
+            Bound::IsTruth {
+                negated: false,
+                value: col0(),
+                truth: true,
+            },
+            Bound::Compare(CompareOp::Eq, Conversion::None, col0(), lit()),
+            Bound::And(col0(), lit()),
+            Bound::Or(col0(), lit()),
+            Bound::Binary(BinaryOp::Add, col0(), lit()),
+            Bound::Function("coalesce".into(), vec![*col0(), *lit()]),
+        ];
+        for bound in ok {
+            assert!(is_safe_bound(&bound, &tables, before), "{bound:?}");
+            assert!(is_safe_bound(&bound, &tables, None), "{bound:?}");
+        }
+        let col_expr = |table: &str, name: &str| Expr::Column {
+            table: Some(table.into()),
+            name: name.into(),
+        };
+        let scalar = |expr: Expr| {
+            Box::new(Select {
+                columns: vec![ResultColumn::Expr {
+                    expr,
+                    alias: None,
+                    text: String::new(),
+                }],
+                ..Select::default()
+            })
+        };
+        let inner_ok = [
+            Expr::Literal(Value::Integer(1)),
+            Expr::Outer {
+                value: Value::Null,
+                affinity: None,
+                name: None,
+            },
+            col_expr("a", "x"),
+            Expr::Not(Box::new(col_expr("a", "x"))),
+            Expr::Negate(Box::new(col_expr("a", "x"))),
+            Expr::BitNot(Box::new(col_expr("a", "x"))),
+            Expr::Plus(Box::new(col_expr("a", "x"))),
+            Expr::Cast {
+                value: Box::new(col_expr("a", "x")),
+                affinity: Affinity::Integer,
+            },
+            Expr::IsTruth {
+                negated: false,
+                value: Box::new(col_expr("a", "x")),
+                truth: true,
+            },
+            Expr::Compare(
+                CompareOp::Eq,
+                Box::new(col_expr("a", "x")),
+                Box::new(Expr::Literal(Value::Integer(1))),
+            ),
+            Expr::And(
+                Box::new(col_expr("a", "x")),
+                Box::new(Expr::Literal(Value::Integer(1))),
+            ),
+            Expr::Or(
+                Box::new(col_expr("a", "x")),
+                Box::new(Expr::Literal(Value::Integer(1))),
+            ),
+            Expr::Binary(
+                BinaryOp::Add,
+                Box::new(col_expr("a", "x")),
+                Box::new(Expr::Literal(Value::Integer(1))),
+            ),
+            Expr::Function {
+                name: "coalesce".into(),
+                args: vec![col_expr("a", "x"), Expr::Literal(Value::Integer(0))],
+            },
+        ];
+        for expr in inner_ok {
+            let bound = Bound::Subquery(Test::Scalar(Some(Affinity::Integer)), scalar(expr));
+            assert!(is_safe_bound(&bound, &tables, before), "{bound:?}");
+            assert!(is_safe_bound(&bound, &tables, None), "{bound:?}");
+        }
+        // Rowid/column of outer source inside scalar subquery is safe for both
+        // modes; inner source is safe only when `before` is `None`.
+        let mut real_tables = tables.clone();
+        real_tables[0].root_page = 2;
+        real_tables[1].root_page = 3;
+        assert!(safe_scalar_subquery(
+            &scalar(col_expr("a", "rowid")),
+            &real_tables,
+            before
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(col_expr("t", "rowid")),
+            &real_tables,
+            before
+        ));
+        assert!(safe_scalar_subquery(
+            &scalar(col_expr("t", "rowid")),
+            &real_tables,
+            None
+        ));
+        assert!(!safe_scalar_subquery(&Select::default(), &tables, before));
+        assert!(!safe_scalar_subquery(
+            &Select {
+                from: Some(crate::sql::FromClause {
+                    first: TableRef {
+                        schema: crate::sql::SchemaName::Main,
+                        name: "a".into(),
+                        alias: None,
+                        subquery: None,
+                    },
+                    joins: Vec::new(),
+                }),
+                ..Select::default()
+            },
+            &tables,
+            before
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(col_expr("t", "y")),
+            &tables,
+            before
+        ));
+        assert!(safe_scalar_subquery(
+            &scalar(col_expr("t", "y")),
+            &tables,
+            None
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(col_expr("nope", "y")),
+            &tables,
+            before
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(col_expr("nope", "y")),
+            &tables,
+            None
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(Expr::Function {
+                name: "abs".into(),
+                args: vec![col_expr("a", "x")],
+            }),
+            &tables,
+            before
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(Expr::Function {
+                name: "abs".into(),
+                args: vec![col_expr("a", "x")],
+            }),
+            &tables,
+            None
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(Expr::Exists(Box::default())),
+            &tables,
+            before
+        ));
+        assert!(!is_safe_bound(&col1(), &tables, before));
+        assert!(is_safe_bound(&col1(), &tables, None));
+        assert!(!is_safe_bound(&Bound::Rowid(1), &tables, before));
+        assert!(is_safe_bound(&Bound::Rowid(1), &tables, None));
+        let bad = [
+            Bound::Aggregate(0),
+            Bound::Subquery(Test::Exists, Box::default()),
+            Bound::Raise(crate::sql::ConflictAction::Abort, None),
+            Bound::Pattern {
+                op: PatternOp::Like,
+                negated: false,
+                escape: Escape::None,
+                value: col0(),
+                pattern: lit(),
+            },
+            Bound::Between {
+                negated: false,
+                value: col0(),
+                low: (Conversion::None, lit()),
+                high: (Conversion::None, col0()),
+            },
+            Bound::InList(Conversion::None, false, col0(), vec![*lit()]),
+            Bound::Case {
+                base: Some(col0()),
+                branches: vec![(Conversion::None, *col0(), *lit())],
+                otherwise: Some(col0()),
+            },
+            Bound::Function("abs".into(), vec![*col0()]),
+        ];
+        for bound in bad {
+            assert!(!is_safe_bound(&bound, &tables, before), "{bound:?}");
+            assert!(!is_safe_bound(&bound, &tables, None), "{bound:?}");
+        }
     }
 }

@@ -28,6 +28,7 @@ mod insert_conflict;
 mod insert_select;
 mod instead;
 mod join;
+mod join_lookup;
 mod join_outer;
 #[cfg(unix)]
 mod link;

@@ -622,7 +622,7 @@ fn bind_pair(
 /// the only table, and with two or more tables it is ambiguous. Without a
 /// qualifier, the excluded row of an upsert (`Table::excluded`) loses to the
 /// other tables.
-fn resolve(qualifier: &Option<String>, name: &str, tables: &[Table]) -> Result<Bound> {
+pub(super) fn resolve(qualifier: &Option<String>, name: &str, tables: &[Table]) -> Result<Bound> {
     if let Some(q) = qualifier {
         let source = tables
             .iter()
