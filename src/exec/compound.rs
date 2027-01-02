@@ -2,7 +2,7 @@
 //! left to right. One sort and one limit apply to the whole result.
 
 use super::compare::compare_values;
-use super::expr::Outer;
+use super::expr::{bool_name, Outer};
 use super::select::{ordinal, run_select_typed, same_row, QueryResult};
 use super::with::{compound_types, ColumnType, Context};
 use crate::error::{Error, Result};
@@ -200,6 +200,11 @@ fn sort_index(
             .iter()
             .zip(selects)
             .find_map(|(names, select)| part_column(names, select, table.as_deref(), name, false))
+            .ok_or_else(no_match),
+        Expr::Bool(value) => names
+            .iter()
+            .zip(selects)
+            .find_map(|(names, select)| part_column(names, select, None, bool_name(*value), false))
             .ok_or_else(no_match),
         // `+name` has to be the same text as a result column: `SELECT +a ...
         // ORDER BY +a`.

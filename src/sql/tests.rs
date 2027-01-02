@@ -258,8 +258,8 @@ fn literals() {
     assert_eq!(expr("'a'"), Expr::Literal(Value::Text("a".into())));
     assert_eq!(expr("x'01'"), Expr::Literal(Value::Blob(vec![1])));
     assert_eq!(expr("null"), Expr::Literal(Value::Null));
-    assert_eq!(expr("TRUE"), int(1));
-    assert_eq!(expr("false"), int(0));
+    assert_eq!(expr("TRUE"), Expr::Bool(true));
+    assert_eq!(expr("false"), Expr::Bool(false));
     // A quoted word is a name, not a constant.
     assert_eq!(expr("\"null\""), col("null"));
     assert_eq!(expr("[true]"), col("true"));
@@ -432,7 +432,10 @@ fn is_true_and_is_false_need_the_bare_word() {
     assert_eq!(expr("a IS ((FALSE))"), truth(false, false));
     // The word with anything else around it is a number.
     let is_int = |i: i64| cmp(CompareOp::Is, col("a"), int(i));
-    assert_eq!(expr("a IS +TRUE"), is_int(1));
+    assert_eq!(
+        expr("a IS +TRUE"),
+        cmp(CompareOp::Is, col("a"), Expr::Bool(true))
+    );
     assert_eq!(
         expr("a IS (TRUE AND 1)"),
         cmp(CompareOp::Is, col("a"), expr("TRUE AND 1"))
@@ -442,8 +445,14 @@ fn is_true_and_is_false_need_the_bare_word() {
         expr("a IS TRUE + 0"),
         cmp(CompareOp::Is, col("a"), expr("TRUE + 0"))
     );
-    assert_eq!(expr("a = TRUE"), cmp(CompareOp::Eq, col("a"), int(1)));
-    assert_eq!(expr("TRUE IS a"), cmp(CompareOp::Is, int(1), col("a")));
+    assert_eq!(
+        expr("a = TRUE"),
+        cmp(CompareOp::Eq, col("a"), Expr::Bool(true))
+    );
+    assert_eq!(
+        expr("TRUE IS a"),
+        cmp(CompareOp::Is, Expr::Bool(true), col("a"))
+    );
     assert_eq!(expr("a IS 1"), is_int(1));
     // A quoted word is a name.
     assert_eq!(

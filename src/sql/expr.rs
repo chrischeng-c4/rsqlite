@@ -113,13 +113,17 @@ impl Parser<'_> {
             let below = self.height;
             let outer = self.open(below);
             let null = Expr::Literal(Value::Null);
+            let mut postfix = false;
             if self.keyword("ISNULL") {
                 left = compare(CompareOp::Is, left, null);
+                postfix = true;
             } else if self.keyword("NOTNULL") {
                 left = compare(CompareOp::IsNot, left, null);
+                postfix = true;
             } else if self.at_keyword("NOT") && self.keyword_at(1, "NULL") {
                 self.advance(2);
                 left = compare(CompareOp::IsNot, left, null);
+                postfix = true;
             } else if self.symbol("=") || self.symbol("==") {
                 left = compare(CompareOp::Eq, left, self.relational()?);
             } else if self.symbol("!=") || self.symbol("<>") {
@@ -159,9 +163,7 @@ impl Parser<'_> {
                     left = self.between(left, negated)?;
                 } else {
                     left = self.in_list(left, negated)?;
-                    self.close(outer)?;
-                    left = self.relational_tail(left)?;
-                    continue;
+                    postfix = true;
                 }
             } else {
                 self.height = below;
@@ -169,6 +171,9 @@ impl Parser<'_> {
                 return Ok(left);
             }
             self.close(outer)?;
+            if postfix {
+                left = self.relational_tail(left)?;
+            }
         }
     }
 
@@ -646,16 +651,17 @@ impl Parser<'_> {
 
     fn word(&mut self) -> Result<Expr> {
         let quoted = matches!(self.peek(), Some(Token::Quoted(_)));
-        let constant = [
-            ("NULL", Value::Null),
-            ("TRUE", Value::Integer(1)),
-            ("FALSE", Value::Integer(0)),
-        ]
-        .into_iter()
-        .find(|(word, _)| !quoted && self.at_keyword(word));
-        if let Some((_, value)) = constant {
+        if !quoted && self.at_keyword("NULL") {
             self.advance(1);
-            return Ok(Expr::Literal(value));
+            return Ok(Expr::Literal(Value::Null));
+        }
+        if !quoted && self.at_keyword("TRUE") {
+            self.advance(1);
+            return Ok(Expr::Bool(true));
+        }
+        if !quoted && self.at_keyword("FALSE") {
+            self.advance(1);
+            return Ok(Expr::Bool(false));
         }
         if !quoted && self.at_keyword("CASE") {
             return self.case_expr();
@@ -866,7 +872,11 @@ impl Parser<'_> {
     /// An integer constant, for `LIMIT` and `OFFSET`. A bound parameter is
     /// a constant too, and its value is read the way the reference reads it.
     pub(super) fn integer(&mut self) -> Result<i64> {
-        match self.expr()? {
+        let expr = self.expr()?;
+        if let Some(i) = const_bool_integer(&expr) {
+            return Ok(i);
+        }
+        match expr {
             Expr::Literal(value) => {
                 limit_integer(&value).ok_or_else(|| Error::Sql("datatype mismatch".into()))
             }
@@ -874,6 +884,17 @@ impl Parser<'_> {
                 "a LIMIT or OFFSET that is not an integer constant",
             )),
         }
+    }
+}
+
+/// The integer of an unquoted `TRUE` or `FALSE` with any unary `-` or `~`
+/// signs (and brackets). Unary `+` is already stripped by `plus`.
+fn const_bool_integer(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Bool(value) => Some(i64::from(*value)),
+        Expr::Negate(inner) => Some(const_bool_integer(inner)?.wrapping_neg()),
+        Expr::BitNot(inner) => Some(!const_bool_integer(inner)?),
+        _ => None,
     }
 }
 

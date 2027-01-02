@@ -73,7 +73,7 @@ fn path(expr: &Expr) -> usize {
     let boxed = |expr: &Option<Box<Expr>>| expr.as_deref().map_or(0, path);
     let below = |most: usize| if most == 0 { 0 } else { most + 1 };
     match expr {
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Outer { .. } => 0,
+        Expr::Literal(_) | Expr::Bool(_) | Expr::Column { .. } | Expr::Outer { .. } => 0,
         Expr::Subquery(_) | Expr::Exists(_) => 1,
         Expr::InSelect { value, .. } => 1 + path(value),
         Expr::Inner { test, .. } => match test {

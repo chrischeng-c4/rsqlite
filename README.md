@@ -132,13 +132,14 @@ A statement text can have more than one statement, with `;` between them.
     `_rowid_` and `oid`, and another name for a result column (`AS`, a bare name, or a text literal).
     A name in `WHERE`, `ON`, `GROUP BY`, `HAVING` or an `ORDER BY` expression resolves to a result
     column alias when no column of the tables has that name, and aliases expand before lookup planning.
+    See [docs/names.md](docs/names.md) for the full resolution order and `TRUE`/`FALSE` rules.
   - `SELECT` without `FROM`, for constants.
   - `SELECT DISTINCT` drops the rows that are equal in every result column, and `SELECT ALL`
     keeps all rows (the default). NULL equals NULL; `1` and `1.0` are equal; `'1'`, `'a'` and
     `'A'` are not equal to each other or to a number, and text compares as in the reference
     version (case sensitive). It works with `*`, expressions, `ORDER BY`, `LIMIT` and `OFFSET`,
     on an empty table, with no `FROM`, and over a join.
-  - One table: `WHERE rowid = literal` (also with the name of the `INTEGER PRIMARY KEY` column, including `NULL`) seeks at most one path of the table B-tree, and `WHERE col = literal` (or such a term inside `AND`) with a non-NULL literal on the first column of an index reads only the matching rows through the index when the database text encoding is UTF-8. A `WHERE col = NULL` on an ordinary index scans the table. This holds for `SELECT`, `UPDATE`, `DELETE` and trigger bodies. On the inner side of an inner, cross or left join, an equality `col = expr` uses the same lookup when `expr` reads only earlier tables (or none), contains only infallible operations (or a simple scalar subquery without `FROM`, `WITH`, `WHERE`, `GROUP BY`, `HAVING` or `ORDER BY`), no earlier `ON`/`WHERE` term (or, for a `WHERE` lookup, any later join's `ON`) can error or `RAISE`, the comparison conversion matches the key, and (for ordinary indexes) the database text encoding is UTF-8; otherwise the join reads the whole table.
+  - One table: `WHERE rowid = literal` (also with the name of the `INTEGER PRIMARY KEY` column, including `NULL`) seeks at most one path of the table B-tree, and `WHERE col = literal` (or such a term inside `AND`) with a non-NULL literal on the first column of an index reads only the matching rows through the index when the database text encoding is UTF-8. A `WHERE col = NULL` on an ordinary index scans the table. This holds for `SELECT`, `UPDATE`, `DELETE` and trigger bodies. On the inner side of an inner, cross or left join, an equality `col = expr` uses the same lookup when `expr` reads only earlier tables (or none), contains only infallible operations (or a simple scalar subquery without `FROM`, `WITH`, `WHERE`, `GROUP BY`, `HAVING` or `ORDER BY`), no earlier `ON`/`WHERE` term (or, for a `WHERE` lookup, any later join's `ON`) can error or `RAISE`, the comparison conversion matches the key, and (for ordinary indexes) the database text encoding is UTF-8; otherwise the join reads the whole table. See [docs/lookup.md](docs/lookup.md).
   - The aggregate functions `count`, `sum`, `total`, `avg`, `min`, `max` and
     `group_concat` with one argument (`group_concat` also with a separator),
     or `count(*)`. `DISTINCT` is allowed before the argument
@@ -766,6 +767,32 @@ These are the differences in the features that `rsqlite` has.
   temp (in `FROM`, a join, a compound `SELECT`, `INSERT ... SELECT` or a
   subquery) gives "unsupported", because the temp database is a second pager.
   A view of main never reads a temp table (the reference version does the same).
+- **Constant expressions in `ORDER BY`.** `ORDER BY (1e0 IS NULL)` and
+  `ORDER BY a AND 0` give the rows in `rsqlite`, whereas the reference version
+  reports "ORDER BY term out of range".
+- **`WHERE 1 OR count(*)` with `GROUP BY`.** `rsqlite` reports "misuse of
+  aggregate function count()", whereas the reference version folds the
+  condition and returns rows.
+- **`UPDATE OR IGNORE` with an indexed range.** For a range filter such as
+  `WHERE e < 10` on an indexed column, `rsqlite` visits matching rows in rowid
+  order rather than index order, so a different row can win a conflict. SQL
+  does not define this order.
+- **Column name in a `UNIQUE` conflict message.** When one row triggers two
+  `UNIQUE` constraints with different `ON CONFLICT` actions (such as
+  `IGNORE` on `ac.a` and `REPLACE` on `ac.b`), both programs refuse the row
+  under `OR ABORT` or `OR FAIL`, but `rsqlite` names `ac.b` while the
+  reference version names `ac.a`.
+- **Invalid UTF-8 text.** Reading a stored text value that is not valid UTF-8
+  returns the error "text is not valid UTF-8", because `Value::Text` holds a
+  `String`.
+- **File cut inside its last page.** `rsqlite` returns an error when the last
+  page of a database file is short, whereas the reference version reads the
+  missing bytes as zeros.
+- **Error or `RAISE` in a later `LEFT JOIN`'s `ON`.** For a query such as
+  `SELECT count(*) FROM z CROSS JOIN p LEFT JOIN p AS q ON abs(z.x) > 0 WHERE p.id = z.x`,
+  the reference version returns `0` after narrowing `p` via `WHERE`, while
+  `rsqlite` falls back to scanning `p` and reports "integer overflow" so an
+  error or `RAISE` in a later `ON` is not skipped.
 
 ## Checked behaviour
 

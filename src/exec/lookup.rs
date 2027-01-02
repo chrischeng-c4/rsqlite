@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use super::compare::{compare_values, convert_for_affinity};
-use super::expr::ROWID_NAMES;
+use super::expr::{constant_value, ROWID_NAMES};
 use super::select::Rows;
 use super::table::Table;
 use crate::btree::{IndexCursor, TableCursor};
@@ -167,16 +167,6 @@ fn terms_of<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-/// The value of a literal. A value of a trigger row or of a subquery has a
-/// `+` before it: see `pseudo` and `subquery`.
-pub(super) fn constant(expr: &Expr) -> Option<&Value> {
-    match expr {
-        Expr::Plus(inner) => constant(inner),
-        Expr::Literal(value) => Some(value),
-        _ => None,
-    }
-}
-
 /// The target (rowid or column position) and the value of a term
 /// `column = literal` (either order) of `table`. `None` for any other term
 /// and for a column of another table.
@@ -185,9 +175,14 @@ fn key_term(term: &Expr, table: &Table) -> Option<(Target, Value)> {
         return None;
     };
     let (qualifier, name, literal) = match (left.as_ref(), right.as_ref()) {
-        (Expr::Column { table, name }, other) | (other, Expr::Column { table, name }) => {
-            (table, name, constant(other)?)
-        }
+        (Expr::Column { table: qual, name }, other)
+        | (other, Expr::Column { table: qual, name }) => (
+            qual,
+            name,
+            constant_value(other, std::slice::from_ref(table))
+                .ok()
+                .flatten()?,
+        ),
         _ => return None,
     };
     if let Some(qualifier) = qualifier {
@@ -203,5 +198,5 @@ fn key_term(term: &Expr, table: &Table) -> Option<(Target, Value)> {
         }
         None => return None,
     };
-    Some((target, literal.clone()))
+    Some((target, literal))
 }

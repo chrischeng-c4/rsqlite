@@ -219,6 +219,7 @@ impl Rewrite<'_> {
                 *expr = Expr::Plus(Box::new(found));
             }
             Expr::Column { table: None, .. }
+            | Expr::Bool(_)
             | Expr::Literal(_)
             | Expr::Outer { .. }
             | Expr::Inner { .. } => {}

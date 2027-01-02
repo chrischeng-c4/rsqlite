@@ -9,7 +9,9 @@
 //! outer query. The innermost query that has the name wins.
 
 use super::depth::subquery_height;
-use super::expr::{has_column, outer_column, Outer};
+use super::expr::{
+    bool_name, has_column, outer_bool_column, outer_column, resolve_bool_column, Outer,
+};
 use super::select::{alias_expr, run_select_typed, QueryResult};
 use super::table::Table;
 use super::trigger::take_raised;
@@ -182,6 +184,26 @@ impl Resolver<'_> {
         }
     }
 
+    /// An unquoted `TRUE` / `FALSE`: a real table column wins over an alias,
+    /// which wins over an outer real table column, which wins over the
+    /// constant `1` / `0`.
+    fn bool_word(&mut self, expr: &Expr, value: bool) -> Result<Expr> {
+        if self.outer.is_none() || resolve_bool_column(value, self.tables)?.is_some() {
+            self.own += 1;
+            return Ok(expr.clone());
+        }
+        if self.aliases && alias_expr(bool_name(value), self.select).is_some() {
+            return Ok(expr.clone());
+        }
+        match outer_bool_column(value, self.outer)? {
+            Some(outer_val) => {
+                self.outside += 1;
+                Ok(outer_val)
+            }
+            None => Ok(expr.clone()),
+        }
+    }
+
     /// `expr` with each subquery and each name of an outer query resolved.
     ///
     /// A deep expression has one frame of this function for each level. So
@@ -197,6 +219,7 @@ impl Resolver<'_> {
                 select,
             } => self.in_select(*negated, value, select),
             Expr::Column { table, name } => self.column(expr, table, name),
+            Expr::Bool(value) => self.bool_word(expr, *value),
             Expr::Literal(_) | Expr::Outer { .. } | Expr::Inner { .. } => Ok(expr.clone()),
             Expr::Compare(op, left, right) => self.compare(*op, left, right),
             Expr::Not(inner) => self.unary(inner, Expr::Not),
@@ -240,6 +263,17 @@ impl Resolver<'_> {
                 truth,
             } => {
                 let (negated, truth) = (*negated, *truth);
+                if self.outer.is_some() && resolve_bool_column(truth, self.tables)?.is_none() {
+                    if let Some(outer_val) = outer_bool_column(truth, self.outer)? {
+                        let op = if negated {
+                            CompareOp::IsNot
+                        } else {
+                            CompareOp::Is
+                        };
+                        let left = self.boxed(value)?;
+                        return Ok(Expr::Compare(op, left, Box::new(outer_val)));
+                    }
+                }
                 self.unary(value, move |value| Expr::IsTruth {
                     negated,
                     value,
@@ -599,6 +633,7 @@ fn any_node(expr: &Expr, is: &dyn Fn(&Expr) -> bool) -> bool {
     let boxed = |expr: &Option<Box<Expr>>| expr.as_deref().is_some_and(one);
     match expr {
         Expr::Literal(_)
+        | Expr::Bool(_)
         | Expr::Column { .. }
         | Expr::Subquery(_)
         | Expr::Exists(_)

@@ -164,7 +164,11 @@ impl<'a> Walk<'a> {
     /// a new kind of expression must be added here.
     fn expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Literal(_) | Expr::Column { .. } | Expr::Outer { .. } | Expr::Inner { .. } => {}
+            Expr::Literal(_)
+            | Expr::Bool(_)
+            | Expr::Column { .. }
+            | Expr::Outer { .. }
+            | Expr::Inner { .. } => {}
             Expr::Not(inner) | Expr::Negate(inner) | Expr::BitNot(inner) | Expr::Plus(inner) => {
                 self.expr(inner)
             }
