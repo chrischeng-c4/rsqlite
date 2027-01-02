@@ -420,6 +420,120 @@ fn join_with_correlated_subqueries_matches_the_reference() {
     assert!(twins
         .step("INSERT INTO ins_log SELECT a.x, t.id FROM a CROSS JOIN t ON t.k = (SELECT a.x)"));
     twins.compare(&["ins_log"]);
+
+    // Safe scalar expressions (coalesce, LIMIT 1 in scalar subquery) keep index order.
+    same(
+        &comp_db,
+        &[
+            "SELECT t.id FROM a CROSS JOIN t ON t.k = coalesce(a.x, 0) LIMIT 1",
+            "SELECT t.id FROM a CROSS JOIN t ON t.k = (SELECT a.x LIMIT 1) LIMIT 1",
+            "SELECT t.id FROM a CROSS JOIN t ON t.k = (SELECT coalesce(a.x, 0) LIMIT 1) LIMIT 1",
+        ],
+    );
+    let expr_twins = Twins::new("join-lookup-coalesce-ins", comp_setup);
+    assert!(expr_twins.step(
+        "INSERT INTO ins_log SELECT a.x, t.id FROM a CROSS JOIN t ON t.k = coalesce(a.x, 0)"
+    ));
+    expr_twins.compare(&["ins_log"]);
+}
+
+#[test]
+fn join_keeps_earlier_raise_and_errors_when_key_missing() {
+    let setup = "CREATE TABLE a(x INTEGER);
+        INSERT INTO a VALUES (-1);
+        CREATE TABLE p(id INTEGER PRIMARY KEY);
+        INSERT INTO p VALUES (2);
+        CREATE TABLE log(v);
+        CREATE TRIGGER g BEFORE INSERT ON log BEGIN
+          SELECT 1 FROM a JOIN p ON (a.x > 0 OR RAISE(ABORT, 'bad key')) AND p.id = a.x;
+        END;";
+    let twins = Twins::new("join-lookup-raise-on", setup);
+    assert!(!twins.step("INSERT INTO log VALUES (77)"));
+    twins.compare(&["log"]);
+
+    let comma_setup = "CREATE TABLE a(x INTEGER);
+        INSERT INTO a VALUES (-1);
+        CREATE TABLE p(id INTEGER PRIMARY KEY);
+        INSERT INTO p VALUES (2);
+        CREATE TABLE log(v);
+        CREATE TRIGGER g BEFORE INSERT ON log BEGIN
+          SELECT 1 FROM a, p WHERE (a.x > 0 OR RAISE(ABORT, 'bad key')) AND p.id = a.x;
+        END;";
+    let comma_twins = Twins::new("join-lookup-raise-where", comma_setup);
+    assert!(!comma_twins.step("INSERT INTO log VALUES (77)"));
+    comma_twins.compare(&["log"]);
+
+    let dir = TempDir::new("join-lookup-where-overflow");
+    let db = dir.file("ovf.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE a(x INTEGER);
+         INSERT INTO a VALUES (-9223372036854775808);
+         CREATE TABLE p(id INTEGER PRIMARY KEY);",
+    )
+    .unwrap();
+    crate::differential::same_error(
+        &db,
+        "SELECT count(*) FROM a, p WHERE abs(a.x) > 0 AND p.id = a.x",
+    );
+}
+
+#[test]
+fn join_on_utf16_text_index_matches_the_reference() {
+    for (name, encoding) in [("utf16le", "UTF-16le"), ("utf16be", "UTF-16be")] {
+        let dir = TempDir::new(&format!("join-lookup-{name}"));
+        let db = dir.file("u16.db");
+        reference::exec(
+            &db,
+            &format!(
+                "PRAGMA encoding = '{encoding}';
+                 CREATE TABLE a(x TEXT);
+                 INSERT INTO a VALUES ('A');
+                 CREATE TABLE p(k TEXT);
+                 CREATE INDEX i ON p(k);
+                 INSERT INTO p VALUES ('A');"
+            ),
+        )
+        .unwrap();
+        same(
+            &db,
+            &[
+                "SELECT a.x, p.k, hex(p.k) FROM a CROSS JOIN p ON p.k = a.x",
+                "SELECT a.x, p.k, hex(p.k) FROM a INNER JOIN p ON p.k = a.x",
+                "SELECT a.x, p.k, hex(p.k) FROM a LEFT JOIN p ON p.k = a.x",
+            ],
+        );
+    }
+}
+
+#[test]
+fn join_composite_index_missing_key_skips_next_row_overflow() {
+    let dir = TempDir::new("join-lookup-comp-overflow");
+    let db_path = dir.file("comp_ovf.db");
+    reference::exec(
+        &db_path,
+        "PRAGMA page_size = 4096;
+         CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER, b BLOB);
+         CREATE INDEX p_kb ON p(k, b);
+         INSERT INTO p VALUES (1, 78, zeroblob(1048576));
+         CREATE TABLE o(x INTEGER);
+         INSERT INTO o VALUES (77);",
+    )
+    .unwrap();
+    let idx_depth = index_tree_depth(&db_path, index_root_page(&db_path, "p_kb"));
+    let outer_and_schema = cold_reads(&db_path, "SELECT count(*) FROM o");
+    let max_reads = outer_and_schema + idx_depth;
+    for sql in [
+        "SELECT p.id FROM o JOIN p ON p.k = o.x",
+        "SELECT p.id FROM o LEFT JOIN p ON p.k = o.x",
+        "SELECT p.id FROM o JOIN p ON p.k = (SELECT o.x)",
+    ] {
+        let count = cold_reads(&db_path, sql);
+        assert!(
+            count <= max_reads,
+            "{sql}: read {count} pages, expected <= {max_reads} (outer+schema {outer_and_schema} + index depth {idx_depth})"
+        );
+    }
 }
 
 #[test]
@@ -442,6 +556,7 @@ fn join_short_circuits_before_fallible_key_expression() {
             "SELECT a.x, p.id FROM a, p WHERE a.x > 0 AND p.id = abs(a.x) ORDER BY a.x",
             "SELECT a.x, p.id FROM a JOIN p ON a.x > 0 AND p.k = abs(a.x) ORDER BY a.x",
             "SELECT a.x, p.id FROM a JOIN p ON a.x > 0 AND p.id = (SELECT abs(a.x)) ORDER BY a.x",
+            "SELECT a.x, p.id FROM a JOIN p ON a.x > 0 AND p.id = coalesce(a.x, abs(a.x)) ORDER BY a.x",
         ],
     );
     // Keep pre-PR short-circuit behavior for LEFT JOIN too (no overflow).
