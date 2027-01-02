@@ -253,3 +253,293 @@ fn a_qualifier_of_another_table_gives_no_index_rows() {
         .unwrap()
         .is_none());
 }
+
+/// A table of `rows` rows with an `INTEGER PRIMARY KEY` (`id`), an indexed
+/// column `k` (`i`), and a 200-byte text column `c` so the rows span many pages.
+fn rowid_table_setup(rows: usize) -> String {
+    let mut parts = vec![
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, c TEXT);".to_string(),
+        "CREATE INDEX t_k ON t(k);".to_string(),
+    ];
+    for start in (1..=rows).step_by(500) {
+        let end = (start + 499).min(rows);
+        let values: Vec<String> = (start..=end)
+            .map(|i| format!("({i}, {i}, '{i:0>200}')"))
+            .collect();
+        parts.push(format!("INSERT INTO t VALUES {};", values.join(",")));
+    }
+    parts.join(" ")
+}
+
+#[test]
+fn rowid_lookup_reads_one_path_in_select_update_and_delete() {
+    let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+    db.query(&rowid_table_setup(20_000)).unwrap();
+    let scan = reads(&mut db, "SELECT count(*) FROM t");
+    assert!(scan > 500, "expected a multi-page table, scan read {scan}");
+
+    // SELECT by rowid alias and rowid synonyms.
+    for sql in [
+        "SELECT c FROM t WHERE id = 77",
+        "SELECT c FROM t WHERE rowid = 77",
+        "SELECT c FROM t WHERE oid = 77",
+        "SELECT c FROM t WHERE _rowid_ = 77",
+        "SELECT c FROM t WHERE 77 = id",
+        "SELECT c FROM t WHERE t.id = 77",
+        "SELECT x.c FROM t x WHERE x.id = 77",
+        "SELECT c FROM t WHERE id = 77 AND k = 77",
+        "SELECT c FROM t WHERE k = 77 AND id = 77",
+        "SELECT c FROM t WHERE id = 999999",
+        "SELECT c FROM t WHERE id = '77'",
+        "SELECT c FROM t WHERE id = 77.0",
+        "SELECT c FROM t WHERE id = 77.5",
+        "SELECT c FROM t WHERE id = 'abc'",
+        "SELECT c FROM t WHERE id = x'3737'",
+        "SELECT c FROM t WHERE id = NULL",
+        "SELECT c FROM t WHERE id = 1e300",
+        "SELECT c FROM t WHERE id = 9223372036854775807",
+    ] {
+        let count = reads(&mut db, sql);
+        assert!(count <= 10, "{sql} read {count} pages (scan {scan})");
+    }
+
+    // UPDATE and DELETE: separate the find pages from the write pages.
+    let find_update_id = reads(
+        &mut db,
+        "UPDATE t SET c = 'no' WHERE id = 77 AND c = 'no-match'",
+    );
+    let total_update_id = reads(&mut db, "UPDATE t SET c = 'updated' WHERE id = 77");
+    let write_update_id = total_update_id.saturating_sub(find_update_id);
+    assert!(
+        find_update_id <= 10,
+        "UPDATE find by rowid read {find_update_id} pages (scan {scan})"
+    );
+    assert!(
+        write_update_id <= 20,
+        "UPDATE write by rowid read {write_update_id} extra pages"
+    );
+
+    let find_delete_id = reads(&mut db, "DELETE FROM t WHERE id = 78 AND c = 'no-match'");
+    let total_delete_id = reads(&mut db, "DELETE FROM t WHERE id = 78");
+    let write_delete_id = total_delete_id.saturating_sub(find_delete_id);
+    assert!(
+        find_delete_id <= 10,
+        "DELETE find by rowid read {find_delete_id} pages (scan {scan})"
+    );
+    assert!(
+        write_delete_id <= 20,
+        "DELETE write by rowid read {write_delete_id} extra pages"
+    );
+
+    // Secondary index lookup in UPDATE and DELETE.
+    let find_update_k = reads(
+        &mut db,
+        "UPDATE t SET c = 'no' WHERE k = 79 AND c = 'no-match'",
+    );
+    let total_update_k = reads(&mut db, "UPDATE t SET c = 'updated' WHERE k = 79");
+    let write_update_k = total_update_k.saturating_sub(find_update_k);
+    assert!(
+        find_update_k <= 20,
+        "UPDATE find by index read {find_update_k} pages (scan {scan})"
+    );
+    assert!(
+        write_update_k <= 20,
+        "UPDATE write by index read {write_update_k} extra pages (scan {scan})"
+    );
+
+    let find_delete_k = reads(&mut db, "DELETE FROM t WHERE k = 80 AND c = 'no-match'");
+    let total_delete_k = reads(&mut db, "DELETE FROM t WHERE k = 80");
+    let write_delete_k = total_delete_k.saturating_sub(find_delete_k);
+    assert!(
+        find_delete_k <= 20,
+        "DELETE find by index read {find_delete_k} pages (scan {scan})"
+    );
+    assert!(
+        write_delete_k <= 20,
+        "DELETE write by index read {write_delete_k} extra pages (scan {scan})"
+    );
+}
+
+#[test]
+fn a_trigger_body_uses_rowid_and_index_lookup() {
+    let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+    db.query(&rowid_table_setup(4_000)).unwrap();
+    db.query(
+        "CREATE TABLE s(x INTEGER);
+         CREATE TABLE log(v TEXT);
+         CREATE TRIGGER s_after AFTER INSERT ON s BEGIN
+           UPDATE t SET c = 'touched' WHERE id = NEW.x;
+           INSERT INTO log SELECT c FROM t WHERE id = NEW.x;
+           DELETE FROM t WHERE k = NEW.x AND id = NEW.x;
+         END;",
+    )
+    .unwrap();
+    let scan = reads(&mut db, "SELECT count(*) FROM t");
+    let count = reads(&mut db, "INSERT INTO s VALUES (77)");
+    assert!(
+        count * 5 < scan,
+        "trigger body read {count} pages (scan {scan})"
+    );
+    assert_eq!(
+        db.query("SELECT v FROM log").unwrap().rows,
+        vec![vec![Value::Text("touched".into())]]
+    );
+    assert!(db
+        .query("SELECT c FROM t WHERE id = 77")
+        .unwrap()
+        .rows
+        .is_empty());
+}
+
+#[test]
+fn a_column_named_rowid_is_not_the_internal_rowid() {
+    let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+    db.query(
+        "CREATE TABLE tr(rowid TEXT, c TEXT);
+         INSERT INTO tr VALUES ('10', 'ten'), ('20', 'twenty');",
+    )
+    .unwrap();
+    assert_eq!(
+        db.query("SELECT c FROM tr WHERE rowid = '10'")
+            .unwrap()
+            .rows,
+        vec![vec![Value::Text("ten".into())]]
+    );
+    assert!(db
+        .query("SELECT c FROM tr WHERE rowid = 1")
+        .unwrap()
+        .rows
+        .is_empty());
+    // When the column literally named rowid is indexed, it uses that index.
+    db.query("CREATE INDEX tr_r ON tr(rowid);").unwrap();
+    assert_eq!(
+        db.query("SELECT c FROM tr WHERE rowid = '20'")
+            .unwrap()
+            .rows,
+        vec![vec![Value::Text("twenty".into())]]
+    );
+}
+
+#[test]
+fn index_rows_handles_rowid_terms_directly() {
+    let scratch = Scratch::new("rowid-direct");
+    {
+        let mut db = Database::open(&scratch.0).unwrap();
+        db.query("CREATE TABLE t(id INTEGER PRIMARY KEY, c); INSERT INTO t VALUES (7, 'q')")
+            .unwrap();
+    }
+    let mut pager = Pager::open(&scratch.0).unwrap();
+    let schema = read_schema(&mut pager).unwrap();
+    let table = Table::find(&schema, "t").unwrap();
+    let eq = |name: &str, value: Value| {
+        Expr::Compare(
+            CompareOp::Eq,
+            Box::new(Expr::Column {
+                table: None,
+                name: name.to_string(),
+            }),
+            Box::new(Expr::Literal(value)),
+        )
+    };
+    assert_eq!(
+        index_rows(&mut pager, &table, Some(&eq("id", Value::Integer(7))))
+            .unwrap()
+            .map(|rows| rows.len()),
+        Some(1)
+    );
+    assert_eq!(
+        index_rows(&mut pager, &table, Some(&eq("rowid", Value::Integer(8))))
+            .unwrap()
+            .map(|rows| rows.len()),
+        Some(0)
+    );
+    assert_eq!(
+        index_rows(&mut pager, &table, Some(&eq("id", Value::Real(7.5))))
+            .unwrap()
+            .map(|rows| rows.len()),
+        Some(0)
+    );
+    assert_eq!(
+        index_rows(&mut pager, &table, Some(&eq("id", Value::Null)))
+            .unwrap()
+            .map(|rows| rows.len()),
+        Some(0)
+    );
+    assert!(
+        index_rows(&mut pager, &table, Some(&eq("nope", Value::Integer(7))))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn composite_index_returns_rows_in_rowid_order() {
+    let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+    db.query(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+         CREATE INDEX i ON t(k, b);
+         INSERT INTO t VALUES (1, 5, 20), (2, 5, 10);",
+    )
+    .unwrap();
+    let err = db
+        .query("UPDATE t SET id = id + 1 WHERE k = 5")
+        .unwrap_err();
+    assert_eq!(err.to_string(), "UNIQUE constraint failed: t.id");
+    assert_eq!(
+        db.query("DELETE FROM t WHERE k = 5 RETURNING id")
+            .unwrap()
+            .rows,
+        vec![vec![Value::Integer(1)], vec![Value::Integer(2)]]
+    );
+}
+
+#[test]
+fn missing_rowid_does_not_read_next_row_overflow_pages() {
+    let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+    db.query(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB);
+         INSERT INTO t VALUES (1, zeroblob(100)), (78, zeroblob(102400)), (99, zeroblob(100));",
+    )
+    .unwrap();
+    let count = reads(&mut db, "SELECT id FROM t WHERE id = 77");
+    assert!(count <= 3, "missing rowid read {count} pages");
+}
+
+#[test]
+fn composite_index_select_keeps_index_order() {
+    let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+    db.query(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+         CREATE INDEX i ON t(k, b);
+         INSERT INTO t VALUES (1, 5, 9223372036854775807), (2, 5, 1), (3, 5, -1);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.query("SELECT id FROM t WHERE k = 5 LIMIT 1")
+            .unwrap()
+            .rows,
+        vec![vec![Value::Integer(3)]]
+    );
+    assert_eq!(
+        db.query("SELECT sum(b) FROM t WHERE k = 5").unwrap().rows,
+        vec![vec![Value::Integer(9_223_372_036_854_775_807)]]
+    );
+}
+
+#[test]
+fn missing_rowid_at_end_of_leaf_does_not_read_right_sibling() {
+    let mut db = Database::from_storage(Box::new(MemStorage::new(Vec::new()))).unwrap();
+    db.query(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB);
+         INSERT INTO t WITH RECURSIVE q(i) AS
+           (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20001)
+           SELECT i, zeroblob(200) FROM q;
+         DELETE FROM t WHERE id = 19;",
+    )
+    .unwrap();
+    let count = reads(&mut db, "SELECT id FROM t WHERE id = 19");
+    assert!(
+        count <= 4,
+        "missing rowid at end of leaf read {count} pages"
+    );
+}

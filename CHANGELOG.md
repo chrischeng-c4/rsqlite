@@ -71,6 +71,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   same as before.
 - An `UPDATE` that keeps the rowid now changes the row in its page, when the
   new row fits. Before, it removed the row and added it again.
+- `SELECT`, `UPDATE`, `DELETE` and trigger bodies read the whole table for
+  `WHERE rowid = value` (or its `INTEGER PRIMARY KEY` name), and `UPDATE` and
+  `DELETE` did not use an index for `WHERE column = value`. Now a single-table
+  equality on the rowid seeks one path of the table B-tree, and `UPDATE` and
+  `DELETE` use an index as `SELECT` does. All matching rows are still
+  collected before the first change.
 
 ## [0.5.0] - 2026-12-13
 
