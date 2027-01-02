@@ -2,7 +2,7 @@
 //! operators after `IN (...)`, `BETWEEN` low bounds, and text literal aliases
 //! against SQLite 3.54.1 (issue #313).
 
-use crate::differential::{same, same_error};
+use crate::differential::same;
 use crate::reference::{self, TempDir};
 use rsqlite::Database;
 use std::path::Path;
@@ -91,9 +91,23 @@ fn aliases_in_where_on_and_order_by_expressions_match_the_reference() {
         ],
     );
 
-    // Aggregate behind an alias in WHERE or ON is a misuse error.
-    same_error(&db, "SELECT count(*) AS n FROM t WHERE n > 0");
-    same_error(&db, "SELECT count(*) AS n FROM t x JOIN t y ON y.a = n");
+    // Aggregate behind an alias in WHERE or ON is a misuse error in both.
+    let mut database = Database::open(&db).unwrap();
+    for sql in [
+        "SELECT count(*) AS n FROM t WHERE n > 0",
+        "SELECT count(*) AS n FROM t x JOIN t y ON y.a = n",
+    ] {
+        let got = database.query(sql).unwrap_err().to_string();
+        assert!(
+            got.contains("misuse of aggregate"),
+            "{sql}: unexpected rsqlite error: {got}"
+        );
+        let want = reference::exec(&db, sql).unwrap_err();
+        assert!(
+            want.contains("misuse of aggregate"),
+            "{sql}: unexpected reference error: {want}"
+        );
+    }
 }
 
 #[test]

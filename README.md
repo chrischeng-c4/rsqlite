@@ -129,7 +129,9 @@ A statement text can have more than one statement, with `;` between them.
     reference version. A join after a right or full join applies to these rows too. A column name that is in more than one table is an error, as in the
     reference version: `ambiguous column name: c`.
   - Result columns: `*`, column names, constants, expressions with the operators below, the rowid names `rowid`,
-    `_rowid_` and `oid`, and another name for a result column (`AS`).
+    `_rowid_` and `oid`, and another name for a result column (`AS`, a bare name, or a text literal).
+    A name in `WHERE`, `ON`, `GROUP BY`, `HAVING` or an `ORDER BY` expression resolves to a result
+    column alias when no column of the tables has that name, and aliases expand before lookup planning.
   - `SELECT` without `FROM`, for constants.
   - `SELECT DISTINCT` drops the rows that are equal in every result column, and `SELECT ALL`
     keeps all rows (the default). NULL equals NULL; `1` and `1.0` are equal; `'1'`, `'a'` and
@@ -248,9 +250,10 @@ A statement text can have more than one statement, with `;` between them.
     and `[^...]`. The results are the results of the reference version, also
     for NULL, numbers and blobs (they are used as text). `ESCAPE` with an
     expression that is not a constant gives the error "unsupported".
-  - `IN` with a list, `BETWEEN` (also with `NOT`) and `CASE` (with and
-    without a base expression), in every expression, with the results of the
-    reference version.
+  - `IN` with a list (including tighter binary operators right after `IN (...)`),
+    `BETWEEN` (also with `NOT`; its low bound allows equality-level operators)
+    and `CASE` (with and without a base expression), in every expression, with
+    the results of the reference version.
   - `CAST(expr AS type)` to `TEXT`, `BLOB`, `INTEGER`, `REAL` and `NUMERIC`, in
     every expression. The type name gives its type affinity by the rules of a
     column type (`varchar(10)` is `TEXT`, `DOUBLE PRECISION` is `REAL`); a

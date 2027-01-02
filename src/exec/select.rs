@@ -145,8 +145,9 @@ fn sort_key(
             Ok(SortKey::Expr(bind_with(expr, tables, aggregates)?))
         }
         expr => {
+            let expanded = expand_aliases(expr, select, tables);
             let before = aggregates.as_ref().map_or(0, Vec::len);
-            let bound = bind_with(expr, tables, aggregates)?;
+            let bound = bind_with(&expanded, tables, aggregates)?;
             // A term that `AND` or `OR` folded is a constant: its aggregates
             // do not make the query an aggregate query.
             if let (Bound::Folded(..), Some(specs)) = (&bound, aggregates) {
@@ -1257,8 +1258,9 @@ fn run_resolved(
                 });
                 continue;
             };
-            let on = bind_condition(expr, tables, &mut None)?;
-            let left_of = bind_condition(expr, &tables[..index + 2], &mut None);
+            let expanded = expand_aliases(expr, select, tables);
+            let on = bind_condition(&expanded, tables, &mut None)?;
+            let left_of = bind_condition(&expanded, &tables[..index + 2], &mut None);
             let link = match left_of {
                 Ok(bound) if join.kind == JoinKind::Inner && !has_right => {
                     let filter = Filter::new([bound]);
@@ -1284,9 +1286,12 @@ fn run_resolved(
     }
     // `WHERE` and the `ON` of an inner join that names a source to its
     // right: all of them must hold.
+    let where_clause = select
+        .where_clause
+        .as_ref()
+        .map(|expr| expand_aliases(expr, select, tables));
     let mut filter = Filter::new(
-        select
-            .where_clause
+        where_clause
             .as_ref()
             .map(|expr| bind_condition(expr, tables, &mut None))
             .transpose()?,
@@ -1354,7 +1359,7 @@ fn run_resolved(
     let sources: Vec<Source<'_>> = match tables {
         [table] => match view_sources[0].take() {
             Some(rows) => vec![Source::Rows(rows)],
-            None => match index_rows(pager, table, select.where_clause.as_ref())? {
+            None => match index_rows(pager, table, where_clause.as_ref())? {
                 Some(rows) => vec![Source::Rows(rows)],
                 None => vec![Source::Rows(read_rows(pager, table)?)],
             },
