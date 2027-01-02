@@ -113,13 +113,17 @@ impl Parser<'_> {
             let below = self.height;
             let outer = self.open(below);
             let null = Expr::Literal(Value::Null);
+            let mut postfix = false;
             if self.keyword("ISNULL") {
                 left = compare(CompareOp::Is, left, null);
+                postfix = true;
             } else if self.keyword("NOTNULL") {
                 left = compare(CompareOp::IsNot, left, null);
+                postfix = true;
             } else if self.at_keyword("NOT") && self.keyword_at(1, "NULL") {
                 self.advance(2);
                 left = compare(CompareOp::IsNot, left, null);
+                postfix = true;
             } else if self.symbol("=") || self.symbol("==") {
                 left = compare(CompareOp::Eq, left, self.relational()?);
             } else if self.symbol("!=") || self.symbol("<>") {
@@ -159,9 +163,7 @@ impl Parser<'_> {
                     left = self.between(left, negated)?;
                 } else {
                     left = self.in_list(left, negated)?;
-                    self.close(outer)?;
-                    left = self.relational_tail(left)?;
-                    continue;
+                    postfix = true;
                 }
             } else {
                 self.height = below;
@@ -169,6 +171,9 @@ impl Parser<'_> {
                 return Ok(left);
             }
             self.close(outer)?;
+            if postfix {
+                left = self.relational_tail(left)?;
+            }
         }
     }
 
@@ -646,16 +651,17 @@ impl Parser<'_> {
 
     fn word(&mut self) -> Result<Expr> {
         let quoted = matches!(self.peek(), Some(Token::Quoted(_)));
-        let constant = [
-            ("NULL", Value::Null),
-            ("TRUE", Value::Integer(1)),
-            ("FALSE", Value::Integer(0)),
-        ]
-        .into_iter()
-        .find(|(word, _)| !quoted && self.at_keyword(word));
-        if let Some((_, value)) = constant {
+        if !quoted && self.at_keyword("NULL") {
             self.advance(1);
-            return Ok(Expr::Literal(value));
+            return Ok(Expr::Literal(Value::Null));
+        }
+        if !quoted && self.at_keyword("TRUE") {
+            self.advance(1);
+            return Ok(Expr::Bool(true));
+        }
+        if !quoted && self.at_keyword("FALSE") {
+            self.advance(1);
+            return Ok(Expr::Bool(false));
         }
         if !quoted && self.at_keyword("CASE") {
             return self.case_expr();

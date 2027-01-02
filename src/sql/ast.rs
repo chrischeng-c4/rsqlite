@@ -35,6 +35,10 @@ pub enum Statement {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Literal(Value),
+    /// The unquoted keyword `TRUE` (`true`) or `FALSE` (`false`). It names a
+    /// column when one exists in scope, and otherwise evaluates to `1` or `0`
+    /// without acting as a positional integer in `ORDER BY` or `GROUP BY`.
+    Bool(bool),
     /// A column name, with the table name when the SQL gives one.
     Column {
         table: Option<String>,

@@ -143,10 +143,12 @@ fn sort_key(
             let expanded = expand_aliases(expr, select, tables);
             let before = aggregates.as_ref().map_or(0, Vec::len);
             let bound = bind_with(&expanded, tables, aggregates)?;
-            // A term that `AND` or `OR` folded is a constant: its aggregates
-            // do not make the query an aggregate query.
-            if let (Bound::Folded(..), Some(specs)) = (&bound, aggregates) {
-                specs.truncate(before);
+            // A term whose aggregates were all folded away is a constant: its
+            // dropped aggregates do not make the query an aggregate query.
+            if let Some(specs) = aggregates {
+                if !has_aggregate_in(&bound, false) {
+                    specs.truncate(before);
+                }
             }
             Ok(SortKey::Expr(bound))
         }
@@ -302,6 +304,7 @@ fn expand_aliases(expr: &Expr, select: &Select, tables: &[Table]) -> Expr {
             select: select.clone(),
         },
         Expr::Literal(_)
+        | Expr::Bool(_)
         | Expr::Column { .. }
         | Expr::Subquery(_)
         | Expr::Exists(_)
@@ -356,40 +359,45 @@ const AGGREGATE_IN_GROUP_BY: &str = "aggregate functions are not allowed in the 
 
 /// True when `bound` calls an aggregate anywhere in its tree.
 fn has_aggregate(bound: &Bound) -> bool {
+    has_aggregate_in(bound, true)
+}
+
+/// True when `bound` calls an aggregate. When `count_folded` is `false`,
+/// aggregates discarded inside `Bound::Folded` are ignored.
+fn has_aggregate_in(bound: &Bound, count_folded: bool) -> bool {
+    let has = |inner: &Bound| has_aggregate_in(inner, count_folded);
     match bound {
         Bound::Aggregate(_) => true,
         Bound::Not(inner)
         | Bound::Negate(inner)
         | Bound::BitNot(inner)
         | Bound::Plus(inner)
-        | Bound::Cast(_, inner) => has_aggregate(inner),
+        | Bound::Cast(_, inner) => has(inner),
         Bound::Compare(_, _, left, right)
         | Bound::And(left, right)
         | Bound::Or(left, right)
-        | Bound::Binary(_, left, right) => has_aggregate(left) || has_aggregate(right),
-        Bound::Pattern { value, pattern, .. } => has_aggregate(value) || has_aggregate(pattern),
+        | Bound::Binary(_, left, right) => has(left) || has(right),
+        Bound::Pattern { value, pattern, .. } => has(value) || has(pattern),
         Bound::Between {
             value, low, high, ..
-        } => has_aggregate(value) || has_aggregate(&low.1) || has_aggregate(&high.1),
-        Bound::IsTruth { value, .. } => has_aggregate(value),
-        Bound::Folded(_, dropped) => has_aggregate(dropped),
-        Bound::InList(_, _, value, items) => {
-            has_aggregate(value) || items.iter().any(has_aggregate)
-        }
+        } => has(value) || has(&low.1) || has(&high.1),
+        Bound::IsTruth { value, .. } => has(value),
+        Bound::Folded(_, dropped) => count_folded && has(dropped),
+        Bound::InList(_, _, value, items) => has(value) || items.iter().any(has),
         Bound::Case {
             base,
             branches,
             otherwise,
         } => {
-            base.as_deref().is_some_and(has_aggregate)
+            base.as_deref().is_some_and(has)
                 || branches
                     .iter()
-                    .any(|(_, when, then)| has_aggregate(when) || has_aggregate(then))
-                || otherwise.as_deref().is_some_and(has_aggregate)
+                    .any(|(_, when, then)| has(when) || has(then))
+                || otherwise.as_deref().is_some_and(has)
         }
-        Bound::Function(_, args) => args.iter().any(has_aggregate),
-        Bound::Raise(_, message) => message.as_deref().is_some_and(has_aggregate),
-        Bound::Subquery(Test::In(_, _, value, _), _) => has_aggregate(value),
+        Bound::Function(_, args) => args.iter().any(has),
+        Bound::Raise(_, message) => message.as_deref().is_some_and(has),
+        Bound::Subquery(Test::In(_, _, value, _), _) => has(value),
         Bound::Literal(_)
         | Bound::Column(_)
         | Bound::Rowid(_)
@@ -529,6 +537,10 @@ fn safe_scalar_subquery(select: &Select, tables: &[Table], before: Option<(usize
 fn safe_inner_expr(expr: &Expr, tables: &[Table], before: Option<(usize, usize)>) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Outer { .. } => true,
+        Expr::Bool(value) => match resolve(&None, if *value { "true" } else { "false" }, tables) {
+            Ok(Bound::Column(col)) => before.is_none_or(|(before_cols, _)| col < before_cols),
+            _ => true,
+        },
         Expr::Column { table, name } => match resolve(table, name, tables) {
             Ok(Bound::Column(col)) => before.is_none_or(|(before_cols, _)| col < before_cols),
             Ok(Bound::Rowid(src)) => before.is_none_or(|(_, index)| src < index),
@@ -2419,6 +2431,8 @@ mod tests {
         };
         let inner_ok = [
             Expr::Literal(Value::Integer(1)),
+            Expr::Bool(true),
+            Expr::Bool(false),
             Expr::Outer {
                 value: Value::Null,
                 affinity: None,
@@ -2474,6 +2488,23 @@ mod tests {
         assert!(safe_scalar_subquery(
             &scalar(col_expr("a", "rowid")),
             &real_tables,
+            before
+        ));
+        assert!(safe_scalar_subquery(
+            &scalar(Expr::Bool(true)),
+            &[Table::view(
+                "a",
+                &["true".into()],
+                &[Some(Affinity::Integer)]
+            )],
+            before
+        ));
+        assert!(!safe_scalar_subquery(
+            &scalar(Expr::Bool(true)),
+            &[
+                Table::view("a", &["x".into()], &[Some(Affinity::Integer)]),
+                Table::view("t", &["true".into()], &[Some(Affinity::Integer)]),
+            ],
             before
         ));
         assert!(!safe_scalar_subquery(

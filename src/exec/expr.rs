@@ -254,6 +254,16 @@ pub(crate) fn bind_with(
 ) -> Result<Bound> {
     match expr {
         Expr::Literal(value) => Ok(Bound::Literal(value.clone())),
+        Expr::Bool(value) => {
+            let name = if *value { "true" } else { "false" };
+            match resolve(&None, name, tables) {
+                Ok(bound) => Ok(bound),
+                Err(error) if is_no_such_column(&error) => {
+                    Ok(Bound::Literal(Value::Integer(i64::from(*value))))
+                }
+                Err(error) => Err(error),
+            }
+        }
         Expr::Outer {
             value,
             affinity,

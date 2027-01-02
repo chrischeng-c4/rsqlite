@@ -233,6 +233,7 @@ impl Parser<'_> {
         }
         match self.unary()? {
             Expr::Literal(value) => Ok(ColumnDefault::Value(value)),
+            Expr::Bool(value) => Ok(ColumnDefault::Value(Value::Integer(i64::from(value)))),
             // SQLite reads a name in this place as a string.
             Expr::Column { table: None, name } => Ok(ColumnDefault::Value(Value::Text(name))),
             _ => Err(self.syntax_error()),

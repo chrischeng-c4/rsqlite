@@ -197,6 +197,7 @@ impl Resolver<'_> {
                 select,
             } => self.in_select(*negated, value, select),
             Expr::Column { table, name } => self.column(expr, table, name),
+            Expr::Bool(value) => self.column(expr, &None, if *value { "true" } else { "false" }),
             Expr::Literal(_) | Expr::Outer { .. } | Expr::Inner { .. } => Ok(expr.clone()),
             Expr::Compare(op, left, right) => self.compare(*op, left, right),
             Expr::Not(inner) => self.unary(inner, Expr::Not),
@@ -599,6 +600,7 @@ fn any_node(expr: &Expr, is: &dyn Fn(&Expr) -> bool) -> bool {
     let boxed = |expr: &Option<Box<Expr>>| expr.as_deref().is_some_and(one);
     match expr {
         Expr::Literal(_)
+        | Expr::Bool(_)
         | Expr::Column { .. }
         | Expr::Subquery(_)
         | Expr::Exists(_)

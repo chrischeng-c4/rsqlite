@@ -766,6 +766,32 @@ These are the differences in the features that `rsqlite` has.
   temp (in `FROM`, a join, a compound `SELECT`, `INSERT ... SELECT` or a
   subquery) gives "unsupported", because the temp database is a second pager.
   A view of main never reads a temp table (the reference version does the same).
+- **Constant expressions in `ORDER BY`.** `ORDER BY (1e0 IS NULL)` and
+  `ORDER BY a AND 0` give the rows in `rsqlite`, whereas the reference version
+  reports "ORDER BY term out of range".
+- **`WHERE 1 OR count(*)` with `GROUP BY`.** `rsqlite` reports "misuse of
+  aggregate function count()", whereas the reference version folds the
+  condition and returns rows.
+- **`UPDATE OR IGNORE` and `UPDATE OR REPLACE` with an indexed range.** For a
+  range filter such as `WHERE e < 10` on an indexed column, `rsqlite` visits
+  matching rows in rowid order rather than index order, so a different row can
+  win a conflict. SQL does not define this order.
+- **Column name in a `UNIQUE` conflict message.** When one row triggers two
+  `UNIQUE` constraints with different `ON CONFLICT` actions (such as
+  `IGNORE` on `ac.a` and `REPLACE` on `ac.b`), both programs refuse the row
+  under `OR ABORT` or `OR FAIL`, but `rsqlite` names `ac.b` while the
+  reference version names `ac.a`.
+- **Invalid UTF-8 text.** Reading a stored text value that is not valid UTF-8
+  returns the error "text is not valid UTF-8", because `Value::Text` holds a
+  `String`.
+- **File cut inside its last page.** `rsqlite` returns an error when the last
+  page of a database file is short, whereas the reference version reads the
+  missing bytes as zeros.
+- **Error or `RAISE` in a later `LEFT JOIN`'s `ON`.** For a query such as
+  `SELECT count(*) FROM z CROSS JOIN p LEFT JOIN p AS q ON abs(z.x) > 0 WHERE p.id = z.x`,
+  the reference version returns `0` after narrowing `p` via `WHERE`, while
+  `rsqlite` falls back to scanning `p` and reports "integer overflow" so an
+  error or `RAISE` in a later `ON` is not skipped.
 
 ## Checked behaviour
 

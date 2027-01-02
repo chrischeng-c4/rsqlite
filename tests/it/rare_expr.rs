@@ -90,10 +90,12 @@ fn columns_named_true_and_false_win_over_constants() {
             "SELECT true + 1 FROM s LIMIT 1",
             "SELECT (SELECT true FROM s LIMIT 1) FROM o",
             "SELECT * FROM d",
+            "SELECT \"true\" FROM t ORDER BY true",
         ],
     );
-    crate::differential::same_error(&db, "SELECT \"true\" FROM s");
+    crate::differential::same_error(&db, "SELECT [true] FROM s");
     crate::differential::same_error(&db, "SELECT s.true FROM s");
+    crate::differential::same_error(&db, "SELECT true FROM t a JOIN t b ON 1");
 }
 
 #[test]
