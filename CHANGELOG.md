@@ -79,10 +79,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   collected before the first change.
 - The inner side of an inner, cross or left join now seeks the table B-tree for
   a rowid equality and uses an index for an equality on the first column of an
-  index when the other operand reads only earlier tables (or none) and the
-  comparison conversion matches the key. The order of a join with no
-  `ORDER BY` can change when an index has more than one column: the inner rows
-  now come in the order of the index, as in SQLite, instead of rowid order.
+  index when the other operand reads only earlier tables (or none), uses only
+  infallible operations (or a simple scalar subquery with no `FROM`, `WITH`,
+  `WHERE`, `GROUP BY`, `HAVING` or `ORDER BY`), no earlier `ON`/`WHERE` term
+  can error or `RAISE`, the comparison conversion matches the key, and (for
+  ordinary indexes) the database uses UTF-8. Queries that do not meet these
+  conditions (including right/full joins, fallible keys or earlier terms,
+  `CASE`/`IN`/`BETWEEN`/`LIKE`/`GLOB`, and UTF-16 index lookups) fall back to
+  a full scan. The order of a join with no `ORDER BY` can change when an index
+  has more than one column: the inner rows now come in the order of the index,
+  as in SQLite, instead of rowid order.
 
 ## [0.5.0] - 2026-12-13
 

@@ -33,6 +33,12 @@ pub(crate) fn arity(name: &str) -> Option<(usize, Option<usize>)> {
     })
 }
 
+/// True when the known scalar function `name` (in lower case) never returns
+/// an error for any evaluated argument values.
+pub(super) fn is_infallible(name: &str) -> bool {
+    arity(name).is_some() && !matches!(name, "abs" | "zeroblob")
+}
+
 /// Calls the function `name` (in lower case) with its evaluated arguments.
 /// The parser checks the count of the arguments with `arity`.
 pub(crate) fn call(name: &str, args: Vec<Value>) -> Result<Value> {

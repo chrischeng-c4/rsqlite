@@ -74,6 +74,33 @@ fn value(serial_type: i64, bytes: &[u8], encoding: TextEncoding) -> Result<Value
     })
 }
 
+/// Decode the first value of a record when its header and body bytes are
+/// completely present in `prefix`. Returns `Ok(None)` when `prefix` is too
+/// short to hold the complete first value.
+pub fn decode_first_value(prefix: &[u8], encoding: TextEncoding) -> Result<Option<Value>> {
+    let Ok((header_size, at)) = read_varint(prefix) else {
+        return Ok(None);
+    };
+    let Some(header_size) = usize::try_from(header_size)
+        .ok()
+        .filter(|size| *size <= prefix.len() && *size >= at)
+    else {
+        return Ok(None);
+    };
+    if at == header_size {
+        return Ok(None);
+    }
+    let (serial_type, _) = read_varint(&prefix[at..header_size])?;
+    let len = body_len(serial_type)?;
+    let Some(bytes) = header_size
+        .checked_add(len)
+        .and_then(|end| prefix.get(header_size..end))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(value(serial_type, bytes, encoding)?))
+}
+
 /// Decode the bytes of one record into its values.
 pub fn decode_record(payload: &[u8], encoding: TextEncoding) -> Result<Vec<Value>> {
     let (header_size, mut at) = read_varint(payload)?;
@@ -381,5 +408,26 @@ mod tests {
         // A high surrogate with no low surrogate.
         let lone = record(&[(17, &[0xd8, 0x00])]);
         assert!(message(&lone, TextEncoding::Utf16Be).contains("not valid UTF-16"));
+    }
+
+    #[test]
+    fn decode_first_value_reads_local_prefix_or_returns_none() {
+        let encoded = encode_record(&[Value::Integer(78), Value::Blob(vec![0; 100])]);
+        // Header is 4 bytes (len=4, type(78)=1, type(blob(100))=212 in 2 bytes) + 1 byte body.
+        assert_eq!(
+            decode_first_value(&encoded[..5], TextEncoding::Utf8).unwrap(),
+            Some(Value::Integer(78))
+        );
+        // Too short for varint, header, or body.
+        assert_eq!(decode_first_value(&[], TextEncoding::Utf8).unwrap(), None);
+        assert_eq!(
+            decode_first_value(&encoded[..2], TextEncoding::Utf8).unwrap(),
+            None
+        );
+        assert_eq!(decode_first_value(&[1], TextEncoding::Utf8).unwrap(), None);
+        assert_eq!(
+            decode_first_value(&encoded[..4], TextEncoding::Utf8).unwrap(),
+            None
+        );
     }
 }

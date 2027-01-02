@@ -5,5 +5,5 @@ mod record;
 mod varint;
 
 pub use header::{has_sqlite3_magic, Header, TextEncoding, HEADER_SIZE, REFERENCE_VERSION_NUMBER};
-pub use record::{decode_record, encode_record};
+pub use record::{decode_first_value, decode_record, encode_record};
 pub use varint::{read_varint, write_varint};

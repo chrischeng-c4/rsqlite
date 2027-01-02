@@ -6,7 +6,7 @@ use super::cursor::MAX_DEPTH;
 use super::index_page::{IndexCell, IndexPage};
 use crate::error::{Error, Result};
 use crate::exec::{compare_values, convert_for_affinity};
-use crate::format::{decode_record, TextEncoding};
+use crate::format::{decode_first_value, decode_record, TextEncoding};
 use crate::sql::Affinity;
 use crate::storage::Pager;
 use crate::value::Value;
@@ -87,9 +87,7 @@ impl IndexCursor {
         }
     }
 
-    /// The next entry: its key values and its rowid. `None` after the last
-    /// entry.
-    pub fn next_entry(&mut self, pager: &mut Pager) -> Result<Option<(Vec<Value>, i64)>> {
+    fn next_cell(&mut self, pager: &mut Pager) -> Result<Option<IndexCell>> {
         if !self.started {
             self.started = true;
             self.push(pager, self.root)?;
@@ -117,13 +115,40 @@ impl IndexCursor {
             };
             match action {
                 Step::Down(number) => self.push(pager, number)?,
-                Step::Entry(cell) => return Ok(Some(read_entry(pager, &cell)?)),
+                Step::Entry(cell) => return Ok(Some(cell)),
                 Step::Pop => {
                     self.stack.pop();
                 }
             }
         }
         Ok(None)
+    }
+
+    /// The next entry: its key values and its rowid. `None` after the last
+    /// entry.
+    pub fn next_entry(&mut self, pager: &mut Pager) -> Result<Option<(Vec<Value>, i64)>> {
+        self.next_cell(pager)?
+            .map(|cell| read_entry(pager, &cell))
+            .transpose()
+    }
+
+    /// The rowid of the next entry when its key matches `probe`, or `None`
+    /// when the cursor is past the matching range or at the end. For a
+    /// one-column probe on a cell whose first column is local, overflow pages
+    /// of later columns are not read when the key does not match.
+    pub fn next_entry_matching(
+        &mut self,
+        pager: &mut Pager,
+        probe: &[Value],
+        affinities: &[Affinity],
+    ) -> Result<Option<i64>> {
+        let Some(cell) = self.next_cell(pager)? else {
+            return Ok(None);
+        };
+        if compare_cell(pager, &cell, probe, affinities)? != Ordering::Equal {
+            return Ok(None);
+        }
+        Ok(Some(read_entry(pager, &cell)?.1))
     }
 
     /// Put the cursor before the first entry whose key is not less than
@@ -187,6 +212,24 @@ impl IndexCursor {
     }
 }
 
+/// Compare `cell`'s key with `probe`. For a one-column probe on a cell that
+/// overflows, decode only the first column from `cell.local` when it fits so
+/// overflow pages of later columns are not read.
+fn compare_cell(
+    pager: &mut Pager,
+    cell: &IndexCell,
+    probe: &[Value],
+    affinities: &[Affinity],
+) -> Result<Ordering> {
+    if probe.len() == 1 && cell.local.len() < cell.payload_size {
+        if let Some(first) = decode_first_value(&cell.local, TextEncoding::Utf8)? {
+            return Ok(compare_index_keys(&[first], probe, affinities));
+        }
+    }
+    let (key, _) = read_entry(pager, cell)?;
+    Ok(compare_index_keys(&key, probe, affinities))
+}
+
 /// The index of the first cell whose key is not less than `probe`, or the
 /// number of cells when every key is less. The cells are in order, so a
 /// binary search reads the keys of a few cells only.
@@ -199,8 +242,7 @@ fn first_not_less(
     let (mut low, mut high) = (0, cells.len());
     while low < high {
         let middle = low + (high - low) / 2;
-        let (key, _) = read_entry(pager, &cells[middle])?;
-        if compare_index_keys(&key, probe, affinities) == Ordering::Less {
+        if compare_cell(pager, &cells[middle], probe, affinities)? == Ordering::Less {
             low = middle + 1;
         } else {
             high = middle;

@@ -6,7 +6,7 @@ use super::compare::{compare_values, convert_for_affinity};
 use super::expr::ROWID_NAMES;
 use super::select::Rows;
 use super::table::Table;
-use crate::btree::{compare_index_keys, IndexCursor, TableCursor};
+use crate::btree::{IndexCursor, TableCursor};
 use crate::error::{Error, Result};
 use crate::format::decode_record;
 use crate::sql::{Affinity, CompareOp, Expr};
@@ -55,10 +55,7 @@ pub(super) fn lookup_rows(
             let mut cursor = IndexCursor::new(root_page);
             cursor.seek(pager, &probe, &affinities)?;
             let mut rowids = Vec::new();
-            while let Some((stored, rowid)) = cursor.next_entry(pager)? {
-                if compare_index_keys(&stored, &probe, &affinities) != Ordering::Equal {
-                    break;
-                }
+            while let Some(rowid) = cursor.next_entry_matching(pager, &probe, &affinities)? {
                 rowids.push(rowid);
             }
             let mut rows = Vec::with_capacity(rowids.len());

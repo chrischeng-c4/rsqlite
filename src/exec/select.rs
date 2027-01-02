@@ -9,13 +9,14 @@ use super::expr::{
     bind_condition, bind_with, column_name, eval, resolve, AggregateSpec, Bound, Outer, Row,
     RunInner, Test,
 };
+use super::function;
 use super::lookup::{index_rows, lookup_rows, LookupPlan};
 use super::table::Table;
 use super::view::view_rows;
 use super::with::{common_table, ColumnType, Context};
 use crate::btree::TableCursor;
 use crate::error::{Error, Result};
-use crate::format::decode_record;
+use crate::format::{decode_record, TextEncoding};
 use crate::schema::{read_schema, ObjectKind, SchemaEntry};
 use crate::sql::{
     Affinity, AggregateFunc, CompareOp, Expr, JoinKind, OrderTerm, ResultColumn, Select, TableRef,
@@ -461,20 +462,57 @@ fn reads_only_before(bound: &Bound, tables: &[Table], before_cols: usize, index:
             reads_only_before(left, tables, before_cols, index)
                 && reads_only_before(right, tables, before_cols, index)
         }
+        Bound::Function(name, args) => {
+            function::is_infallible(name)
+                && args
+                    .iter()
+                    .all(|arg| reads_only_before(arg, tables, before_cols, index))
+        }
         Bound::Aggregate(_)
         | Bound::Subquery(..)
         | Bound::Raise(..)
         | Bound::Pattern { .. }
         | Bound::Between { .. }
         | Bound::InList(..)
-        | Bound::Case { .. }
-        | Bound::Function(..) => false,
+        | Bound::Case { .. } => false,
+    }
+}
+
+/// True when `bound` cannot raise an error or run a side effect (such as
+/// `RAISE`, `abs(i64::MIN)`, `zeroblob`, or a subquery).
+fn is_infallible_bound(bound: &Bound) -> bool {
+    match bound {
+        Bound::Literal(_)
+        | Bound::Column(_)
+        | Bound::Rowid(_)
+        | Bound::Outer(..)
+        | Bound::Folded(..) => true,
+        Bound::Not(inner)
+        | Bound::Negate(inner)
+        | Bound::BitNot(inner)
+        | Bound::Plus(inner)
+        | Bound::Cast(_, inner)
+        | Bound::IsTruth { value: inner, .. } => is_infallible_bound(inner),
+        Bound::Compare(_, _, left, right)
+        | Bound::And(left, right)
+        | Bound::Or(left, right)
+        | Bound::Binary(_, left, right) => is_infallible_bound(left) && is_infallible_bound(right),
+        Bound::Function(name, args) => {
+            function::is_infallible(name) && args.iter().all(is_infallible_bound)
+        }
+        Bound::Aggregate(_)
+        | Bound::Subquery(..)
+        | Bound::Raise(..)
+        | Bound::Pattern { .. }
+        | Bound::Between { .. }
+        | Bound::InList(..)
+        | Bound::Case { .. } => false,
     }
 }
 
 /// True when a scalar subquery with no `FROM`, `WITH`, `WHERE`, `GROUP BY`,
-/// `HAVING`, `ORDER BY`, `LIMIT`, or `OFFSET` reads only outer sources before
-/// `index` and contains only infallible expressions.
+/// `HAVING`, or `ORDER BY` reads only outer sources before `index` and
+/// contains only infallible expressions.
 fn safe_scalar_subquery(
     select: &Select,
     tables: &[Table],
@@ -487,8 +525,6 @@ fn safe_scalar_subquery(
         || !select.group_by.is_empty()
         || select.having.is_some()
         || !select.order_by.is_empty()
-        || select.limit.is_some()
-        || select.offset != 0
     {
         return false;
     }
@@ -519,6 +555,12 @@ fn safe_inner_expr(expr: &Expr, tables: &[Table], before_cols: usize, index: usi
             safe_inner_expr(left, tables, before_cols, index)
                 && safe_inner_expr(right, tables, before_cols, index)
         }
+        Expr::Function { name, args } => {
+            function::is_infallible(&name.to_ascii_lowercase())
+                && args
+                    .iter()
+                    .all(|arg| safe_inner_expr(arg, tables, before_cols, index))
+        }
         _ => false,
     }
 }
@@ -545,6 +587,7 @@ fn choose_lookup<'a>(
     columns: &[Range<usize>],
     link: &Link,
     filter: &Filter,
+    text_encoding: TextEncoding,
 ) -> Option<Lookup<'a>> {
     let table = &tables[index];
     let range = &columns[index];
@@ -559,48 +602,61 @@ fn choose_lookup<'a>(
     }
     let mut found_index = None;
     for term in terms {
-        let Bound::Compare(CompareOp::Eq, conv, left, right) = term else {
-            continue;
-        };
-        let (target_side, key) = match (left.as_ref(), right.as_ref()) {
-            (Bound::Rowid(src), other) | (other, Bound::Rowid(src)) if *src == index => {
-                (None, other)
-            }
-            (Bound::Column(col), other) | (other, Bound::Column(col)) if range.contains(col) => {
-                (Some(*col - range.start), other)
-            }
-            _ => continue,
-        };
-        if !reads_only_before(key, tables, range.start, index) {
-            continue;
-        }
-        match target_side.filter(|&pos| table.rowid_alias != Some(pos)) {
-            None if *conv == Conversion::Numeric => {
-                return Some(Lookup {
-                    table,
-                    plan: LookupPlan::Rowid,
-                    key: key.clone(),
-                });
-            }
-            Some(pos) if found_index.is_none() => {
-                if let Some(idx) = table
-                    .indexes
-                    .iter()
-                    .find(|idx| idx.columns.first() == Some(&pos))
+        let mut accepted = false;
+        if let Bound::Compare(CompareOp::Eq, conv, left, right) = term {
+            let candidate = match (left.as_ref(), right.as_ref()) {
+                (Bound::Rowid(src), other) | (other, Bound::Rowid(src)) if *src == index => {
+                    Some((None, other))
+                }
+                (Bound::Column(col), other) | (other, Bound::Column(col))
+                    if range.contains(col) =>
                 {
-                    if let Some(affinity) = probe_affinity(table.columns[pos].affinity, *conv) {
-                        found_index = Some(Lookup {
-                            table,
-                            plan: LookupPlan::Index {
-                                root_page: idx.root_page,
-                                affinity,
-                            },
-                            key: key.clone(),
-                        });
+                    Some((Some(*col - range.start), other))
+                }
+                _ => None,
+            };
+            if let Some((target_side, key)) = candidate {
+                if reads_only_before(key, tables, range.start, index) {
+                    accepted = true;
+                    match target_side.filter(|&pos| table.rowid_alias != Some(pos)) {
+                        None if *conv == Conversion::Numeric => {
+                            return Some(Lookup {
+                                table,
+                                plan: LookupPlan::Rowid,
+                                key: key.clone(),
+                            });
+                        }
+                        Some(pos)
+                            if found_index.is_none() && text_encoding == TextEncoding::Utf8 =>
+                        {
+                            if let Some(idx) = table
+                                .indexes
+                                .iter()
+                                .find(|idx| idx.columns.first() == Some(&pos))
+                            {
+                                if let Some(affinity) =
+                                    probe_affinity(table.columns[pos].affinity, *conv)
+                                {
+                                    found_index = Some(Lookup {
+                                        table,
+                                        plan: LookupPlan::Index {
+                                            root_page: idx.root_page,
+                                            affinity,
+                                        },
+                                        key: key.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
-            _ => {}
+        }
+        // Do not skip an earlier term that can error or run RAISE before the
+        // chosen equality term runs.
+        if !accepted && !is_infallible_bound(term) {
+            return found_index;
         }
     }
     found_index
@@ -1317,6 +1373,7 @@ fn run_resolved(
         .collect();
     // The terms that read nothing of the rows run once, before the rows.
     let passes = filter.constant_holds()?;
+    let text_encoding = pager.header().text_encoding;
     // One table with no join: an equality on an indexed column reads only its rows.
     // A join with no RIGHT or FULL join uses rowid or index lookups on inner tables.
     let sources: Vec<Source<'_>> = match tables {
@@ -1334,7 +1391,14 @@ fn run_resolved(
             .map(|((index, table), rows)| match rows.take() {
                 Some(rows) => Ok(Source::Rows(rows)),
                 None if index >= 1 && !has_right => {
-                    match choose_lookup(tables, index, &source_columns, &links[index], &filter) {
+                    match choose_lookup(
+                        tables,
+                        index,
+                        &source_columns,
+                        &links[index],
+                        &filter,
+                        text_encoding,
+                    ) {
                         Some(lookup) => Ok(Source::Lookup(lookup)),
                         None => Ok(Source::Rows(read_rows(pager, table)?)),
                     }
@@ -2400,7 +2464,15 @@ mod tests {
         assert!(!safe_scalar_subquery(&Select::default(), &tables, 1, 1));
         assert!(!safe_scalar_subquery(
             &Select {
-                limit: Some(1),
+                from: Some(crate::sql::FromClause {
+                    first: TableRef {
+                        schema: crate::sql::SchemaName::Main,
+                        name: "a".into(),
+                        alias: None,
+                        subquery: None,
+                    },
+                    joins: Vec::new(),
+                }),
                 ..Select::default()
             },
             &tables,
@@ -2428,9 +2500,17 @@ mod tests {
             1,
             1
         ));
+        assert!(!safe_scalar_subquery(
+            &scalar(Expr::Exists(Box::default())),
+            &tables,
+            1,
+            1
+        ));
+        assert!(!reads_only_before(&col1(), &tables, 1, 1));
+        assert!(is_infallible_bound(&col1()));
+        assert!(!reads_only_before(&Bound::Rowid(1), &tables, 1, 1));
+        assert!(is_infallible_bound(&Bound::Rowid(1)));
         let bad = [
-            *col1(),
-            Bound::Rowid(1),
             Bound::Aggregate(0),
             Bound::Subquery(Test::Exists, Box::default()),
             Bound::Raise(crate::sql::ConflictAction::Abort, None),
@@ -2457,6 +2537,31 @@ mod tests {
         ];
         for bound in bad {
             assert!(!reads_only_before(&bound, &tables, 1, 1), "{bound:?}");
+            assert!(!is_infallible_bound(&bound), "{bound:?}");
+        }
+        let infallible = [
+            *lit(),
+            Bound::Not(col0()),
+            Bound::Negate(col0()),
+            Bound::BitNot(col0()),
+            Bound::Plus(col0()),
+            Bound::Cast(Affinity::Integer, col0()),
+            Bound::IsTruth {
+                negated: false,
+                value: col0(),
+                truth: true,
+            },
+            Bound::Compare(CompareOp::Eq, Conversion::None, col0(), col1()),
+            Bound::And(col0(), col1()),
+            Bound::Or(col0(), col1()),
+            Bound::Binary(BinaryOp::Add, col0(), col1()),
+            Bound::Function("coalesce".into(), vec![*col0(), *col1()]),
+            Bound::Rowid(1),
+            Bound::Outer(Value::Null, None, None),
+            Bound::Folded(Value::Integer(0), col1()),
+        ];
+        for bound in infallible {
+            assert!(is_infallible_bound(&bound), "{bound:?}");
         }
     }
 }

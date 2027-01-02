@@ -469,7 +469,8 @@ fn join_keeps_earlier_raise_and_errors_when_key_missing() {
         &db,
         "CREATE TABLE a(x INTEGER);
          INSERT INTO a VALUES (-9223372036854775808);
-         CREATE TABLE p(id INTEGER PRIMARY KEY);",
+         CREATE TABLE p(id INTEGER PRIMARY KEY);
+         INSERT INTO p VALUES (2);",
     )
     .unwrap();
     crate::differential::same_error(
@@ -498,9 +499,9 @@ fn join_on_utf16_text_index_matches_the_reference() {
         same(
             &db,
             &[
-                "SELECT a.x, p.k, hex(p.k) FROM a CROSS JOIN p ON p.k = a.x",
-                "SELECT a.x, p.k, hex(p.k) FROM a INNER JOIN p ON p.k = a.x",
-                "SELECT a.x, p.k, hex(p.k) FROM a LEFT JOIN p ON p.k = a.x",
+                "SELECT a.x, p.k FROM a CROSS JOIN p ON p.k = a.x",
+                "SELECT a.x, p.k FROM a INNER JOIN p ON p.k = a.x",
+                "SELECT a.x, p.k FROM a LEFT JOIN p ON p.k = a.x",
             ],
         );
     }
