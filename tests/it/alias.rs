@@ -2,8 +2,9 @@
 //! operators after `IN (...)`, `BETWEEN` low bounds, and text literal aliases
 //! against SQLite 3.54.1 (issue #313).
 
-use crate::differential::same;
+use crate::differential::{same, same_error};
 use crate::reference::{self, TempDir};
+use crate::write::Twins;
 use rsqlite::Database;
 use std::path::Path;
 
@@ -286,4 +287,134 @@ fn depth_limits_hold_for_in_tail_and_nested_between() {
     );
     let err = db.query(&nested_between).unwrap_err();
     assert_eq!(err.to_string(), "Recursion limit");
+
+    // A non-nested BETWEEN inside 99 parentheses must still work.
+    let parens = format!(
+        "SELECT {}3 BETWEEN 1 AND 5{}",
+        "(".repeat(99),
+        ")".repeat(99)
+    );
+    assert_eq!(
+        db.query(&parens).unwrap().rows,
+        vec![vec![rsqlite::Value::Integer(1)]]
+    );
+
+    // Nested CASE inside a BETWEEN low bound must keep the full 99-level limit.
+    let mut case_expr = "1".to_string();
+    for _ in 0..98 {
+        case_expr = format!("CASE WHEN 1 THEN {case_expr} ELSE 0 END");
+    }
+    let case_between = format!("SELECT 3 BETWEEN {case_expr} AND 5");
+    assert_eq!(
+        db.query(&case_between).unwrap().rows,
+        vec![vec![rsqlite::Value::Integer(1)]]
+    );
+}
+
+#[test]
+fn rowid_names_and_inner_aliases_follow_reference_resolution_order() {
+    let dir = TempDir::new("alias-resolution-313");
+    let db = dir.file("res.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, ref INTEGER);
+         INSERT INTO p VALUES (1, 2), (2, 3), (3, 1);
+         CREATE TABLE t(a INTEGER, b INTEGER);
+         INSERT INTO t VALUES (1, 10), (2, 20), (3, 15);
+         CREATE TABLE o(n INTEGER, z INTEGER);
+         INSERT INTO o VALUES (3, 1), (100, 2);
+         CREATE TABLE u(k INTEGER);
+         INSERT INTO u VALUES (1), (1), (3);",
+    )
+    .unwrap();
+
+    same(
+        &db,
+        &[
+            // rowid, oid, _rowid_ win over result aliases in WHERE, HAVING and ORDER BY expressions.
+            "SELECT ref AS rowid FROM p WHERE rowid = 1",
+            "SELECT ref AS oid FROM p WHERE oid = 1",
+            "SELECT ref AS _rowid_ FROM p WHERE _rowid_ = 1",
+            "SELECT ref AS rowid FROM p ORDER BY rowid + 0",
+            "SELECT ref AS oid FROM p ORDER BY oid + 0",
+            "SELECT ref AS _rowid_ FROM p ORDER BY _rowid_ + 0",
+            "SELECT ref AS rowid FROM p ORDER BY rowid",
+            "SELECT ref AS rowid FROM p GROUP BY id HAVING rowid > 1 ORDER BY id",
+            // Inner alias wins over an outer column with the same name in WHERE, ON, EXISTS, HAVING.
+            "SELECT z, (SELECT a + 1 AS n FROM t WHERE n = 3) FROM o ORDER BY z",
+            "SELECT z FROM o WHERE EXISTS (SELECT a + 1 AS n FROM t WHERE n = 3) ORDER BY z",
+            "SELECT z, (SELECT x.a + 1 AS n FROM t x JOIN t y ON y.a = n ORDER BY x.a LIMIT 1) FROM o ORDER BY z",
+            "SELECT z, (SELECT a + 1 AS n FROM t WHERE n = 3 GROUP BY a HAVING n = 3) FROM o ORDER BY z",
+            // Qualified outer column still reads the outer table.
+            "SELECT z, (SELECT a + 1 AS n FROM t WHERE o.n = 3 ORDER BY a LIMIT 1) FROM o ORDER BY z",
+        ],
+    );
+
+    // Across two tables, rowid is ambiguous rather than resolving to the alias.
+    same_error(
+        &db,
+        "SELECT x.ref AS rowid FROM p x JOIN p y ON x.id = y.id WHERE rowid = 1",
+    );
+
+    let twins = Twins::new(
+        "alias-rowid-ins-313",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, ref INTEGER);
+         INSERT INTO p VALUES (1, 2), (2, 3), (3, 1);
+         CREATE TABLE out(v INTEGER);",
+    );
+    assert!(twins.step("INSERT INTO out SELECT ref AS rowid FROM p WHERE rowid = 1"));
+    twins.compare(&["out"]);
+}
+
+#[test]
+fn alias_expands_inside_in_select_and_aggregate_arguments() {
+    let dir = TempDir::new("alias-expand-313");
+    let db = dir.file("expand.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE t(a INTEGER, b INTEGER);
+         INSERT INTO t VALUES (1, 10), (2, 20), (3, NULL), (NULL, 5);
+         CREATE TABLE u(k INTEGER);
+         INSERT INTO u VALUES (1), (1), (3);
+         CREATE TABLE o(n INTEGER, z INTEGER);
+         INSERT INTO o VALUES (3, 1), (100, 2);",
+    )
+    .unwrap();
+
+    same(
+        &db,
+        &[
+            // IN / NOT IN (SELECT ...) left operand alias expansion.
+            "SELECT a + 1 AS n FROM t WHERE n IN (SELECT k FROM u) ORDER BY a",
+            "SELECT a + 1 AS n FROM t WHERE n NOT IN (SELECT k FROM u) ORDER BY a",
+            "SELECT x.a + 1 AS n FROM t x JOIN t y ON n IN (SELECT k FROM u) AND y.a = x.a ORDER BY x.a",
+            "SELECT a + 1 AS n FROM t ORDER BY n IN (SELECT k FROM u) DESC, a",
+            "SELECT a + 1 AS n FROM t GROUP BY a HAVING n IN (SELECT k FROM u) ORDER BY a",
+            "SELECT a + 1 AS n FROM t WHERE n IN (SELECT k FROM u WHERE u.k = t.a + 1) ORDER BY a",
+            "SELECT z, (SELECT a + 1 AS n FROM t WHERE n IN (SELECT k FROM u)) FROM o ORDER BY z",
+            // Aggregate argument and separator alias expansion in ORDER BY and HAVING.
+            "SELECT a + 1 AS n FROM t GROUP BY a ORDER BY max(n) DESC",
+            "SELECT a + 1 AS n FROM t GROUP BY a HAVING max(n) > 2 ORDER BY a",
+            "SELECT a + 1 AS n, '-' AS sep FROM t GROUP BY a ORDER BY group_concat(n, sep)",
+        ],
+    );
+
+    let mut database = Database::open(&db).unwrap();
+    let got = database
+        .query("SELECT count(*) AS n FROM t WHERE n IN (SELECT k FROM u)")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        got.contains("misuse of aggregate"),
+        "unexpected rsqlite error: {got}"
+    );
+    let want = reference::exec(
+        &db,
+        "SELECT count(*) AS n FROM t WHERE n IN (SELECT k FROM u)",
+    )
+    .unwrap_err();
+    assert!(
+        want.contains("misuse of aggregate"),
+        "unexpected reference error: {want}"
+    );
 }
