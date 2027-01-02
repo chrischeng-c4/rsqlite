@@ -577,3 +577,123 @@ fn join_short_circuits_before_fallible_key_expression() {
         ]
     );
 }
+
+#[test]
+fn join_where_lookup_does_not_skip_later_on_error() {
+    let cases = [
+        (
+            "later-cross-rowid",
+            "SELECT 1 FROM a CROSS JOIN p CROSS JOIN p AS q \
+             ON (a.x > 0 OR RAISE(ABORT, 'bad key')) WHERE p.id = a.x;",
+        ),
+        (
+            "later-left-rowid",
+            "SELECT 1 FROM a CROSS JOIN p LEFT JOIN p AS q \
+             ON (a.x > 0 OR RAISE(ABORT, 'bad key')) WHERE p.id = a.x;",
+        ),
+        (
+            "later-cross-index",
+            "SELECT 1 FROM a CROSS JOIN p CROSS JOIN p AS q \
+             ON (a.x > 0 OR RAISE(ABORT, 'bad key')) WHERE p.k = a.x;",
+        ),
+        (
+            "later-four-source",
+            "SELECT 1 FROM a CROSS JOIN p CROSS JOIN p AS m CROSS JOIN p AS q \
+             ON (a.x > 0 OR RAISE(ABORT, 'bad key')) WHERE p.id = a.x;",
+        ),
+    ];
+    for (name, body) in cases {
+        let setup = format!(
+            "CREATE TABLE a(x INTEGER);
+             INSERT INTO a VALUES (-1);
+             CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER);
+             CREATE INDEX p_k ON p(k);
+             INSERT INTO p VALUES (2, 2);
+             CREATE TABLE log(v);
+             CREATE TRIGGER g BEFORE INSERT ON log BEGIN
+               {body}
+             END;"
+        );
+        let twins = Twins::new(&format!("join-lookup-{name}"), &setup);
+        assert!(!twins.step("INSERT INTO log VALUES (77)"), "{name}");
+        twins.compare(&["log"]);
+    }
+
+    let dir = TempDir::new("join-lookup-later-on-overflow");
+    let db = dir.file("ovf.db");
+    reference::exec(
+        &db,
+        "CREATE TABLE a(x INTEGER);
+         INSERT INTO a VALUES (-9223372036854775808);
+         CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER);
+         CREATE INDEX p_k ON p(k);
+         INSERT INTO p VALUES (2, 2);",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT count(*) FROM a CROSS JOIN p CROSS JOIN p AS q ON abs(a.x) > 0 WHERE p.id = a.x",
+        "SELECT count(*) FROM a CROSS JOIN p CROSS JOIN p AS q ON abs(a.x) > 0 WHERE p.k = a.x",
+        "SELECT count(*) FROM a CROSS JOIN p LEFT JOIN p AS q ON abs(a.x) > 0 WHERE p.id = a.x",
+        "SELECT count(*) FROM a CROSS JOIN p CROSS JOIN p AS q ON (SELECT abs(a.x)) > 0 WHERE p.id = a.x",
+        "SELECT count(*) FROM a CROSS JOIN p ON (SELECT abs(a.x)) > 0 AND p.id = a.x",
+        "SELECT count(*) FROM a, p WHERE (SELECT abs(a.x)) > 0 AND p.id = a.x",
+    ] {
+        crate::differential::same_error(&db, sql);
+    }
+
+    // A later ON term that is safe (including a safe scalar subquery) still
+    // allows the WHERE lookup on the intermediate source.
+    let page_dir = TempDir::new("join-lookup-later-safe-pages");
+    let db_path = page_dir.file("safe20k.db");
+    reference::exec(
+        &db_path,
+        "PRAGMA page_size = 4096;
+         CREATE TABLE p(id INTEGER PRIMARY KEY, b BLOB);
+         WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 20001)
+           INSERT INTO p SELECT i, zeroblob(200) FROM q;
+         CREATE TABLE o(x INTEGER);
+         INSERT INTO o VALUES (100);",
+    )
+    .unwrap();
+    let p_depth = table_tree_depth(&db_path, root_page(&db_path, "p"));
+    let base = cold_reads(&db_path, "SELECT count(*) FROM o CROSS JOIN o AS q");
+    let count = cold_reads(
+        &db_path,
+        "SELECT p.id FROM o CROSS JOIN p CROSS JOIN o AS q ON (SELECT o.x) > 0 WHERE p.id = o.x",
+    );
+    assert!(
+        count <= base + p_depth,
+        "safe 3-source WHERE lookup read {count} pages, expected <= {} (base {base} + depth {p_depth})",
+        base + p_depth
+    );
+}
+
+#[test]
+fn join_safe_scalar_subquery_before_key_keeps_index_order() {
+    let setup = "CREATE TABLE a(x INTEGER);
+        CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, b INTEGER);
+        CREATE INDEX i ON t(k, b);
+        INSERT INTO a VALUES (5), (6);
+        INSERT INTO t VALUES (1,5,30), (2,5,20), (3,6,9), (4,5,10), (5,6,1);
+        CREATE TABLE ins_log(x INTEGER, tid INTEGER);";
+    let dir = TempDir::new("join-lookup-subq-before-key");
+    let db = dir.file("comp.db");
+    reference::exec(&db, setup).unwrap();
+    same(
+        &db,
+        &[
+            "SELECT t.id FROM a CROSS JOIN t ON (SELECT a.x) > 0 AND t.k = a.x LIMIT 1",
+            "SELECT t.id FROM a INNER JOIN t ON (SELECT a.x) > 0 AND t.k = a.x LIMIT 1",
+            "SELECT t.id FROM a LEFT JOIN t ON (SELECT a.x) > 0 AND t.k = a.x LIMIT 1",
+            "SELECT t.id FROM a, t WHERE (SELECT a.x) > 0 AND t.k = a.x LIMIT 1",
+            "SELECT t.id FROM a CROSS JOIN t ON (SELECT coalesce(a.x, 0) LIMIT 1) > 0 AND t.k = a.x LIMIT 1",
+            "SELECT t.id FROM a CROSS JOIN t ON (SELECT t.k) > 0 AND t.k = a.x LIMIT 1",
+            "SELECT t.id FROM a CROSS JOIN t CROSS JOIN a AS q ON (SELECT a.x) > 0 WHERE (SELECT a.x) > 0 AND t.k = a.x LIMIT 1",
+        ],
+    );
+    let twins = Twins::new("join-lookup-subq-before-ins", setup);
+    assert!(twins.step(
+        "INSERT INTO ins_log SELECT a.x, t.id FROM a CROSS JOIN t ON (SELECT a.x) > 0 AND t.k = a.x"
+    ));
+    twins.compare(&["ins_log"]);
+}
