@@ -32,6 +32,7 @@ mod join_outer;
 #[cfg(unix)]
 mod link;
 mod locks;
+mod lookup;
 mod mvp;
 mod package;
 mod params;
